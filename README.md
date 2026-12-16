@@ -7,8 +7,8 @@ kuroko 2 saves figures and charts you create in PowerPoint or Excel as PDFs you 
 - Getting started
     - [Web app](https://shioyadan.github.io/kuroko2/)
         - Open the link in your browser to get started. PDF conversion runs entirely in your browser without contacting external servers.
-    - [Offline app](https://shioyadan.github.io/kuroko2/kuroko-latest.zip)
-        - Extract the downloaded ZIP and open `index.html`.
+    - [Offline app](https://shioyadan.github.io/kuroko2/kuroko-latest.tar.gz)
+        - Extract the archive and open `kuroko-latest/index.html`.
 - Features
     - Shapes and text stay sharp as vectors. Effects such as shadows may be saved as images.
     - Uploading to Overleaf requires the offline app. Only the Overleaf feature uses the local server, which runs Git on your computer to transfer files.
@@ -26,7 +26,15 @@ kuroko 2 saves figures and charts you create in PowerPoint or Excel as PDFs you 
 
 ### Connecting to Overleaf
 
-Run `./kuroko2.sh` from the extracted folder and open the URL it prints. From there you can upload the PDF you just created to an Overleaf project, or preview and download PDFs already in the project. This feature requires Python 3 and Git. On Windows, run the script in WSL. The hosted web app and an HTML file opened directly cannot connect to Overleaf.
+Launch the offline app with `kuroko2.sh` to upload generated PDFs to an Overleaf project or preview and download PDFs already in the project. This feature requires Python 3 and Git.
+
+Run these commands in a terminal (WSL on Windows), then open the URL printed by the script in your browser. The hosted web app and an HTML file opened directly cannot connect to Overleaf.
+
+```sh
+curl -fLO https://shioyadan.github.io/kuroko2/kuroko-latest.tar.gz
+tar -xzf kuroko-latest.tar.gz
+./kuroko-latest/kuroko2.sh
+```
 
 Make sure Git can access your Overleaf project from the environment where you run the script. To cache your token for eight hours after successful authentication, run the following command.
 
@@ -43,7 +51,7 @@ git config --global credential.https://git.overleaf.com.helper 'cache --timeout=
 ## How to build
 
 Most users should use the [web app](https://shioyadan.github.io/kuroko2/) or
-[offline download](https://shioyadan.github.io/kuroko2/kuroko-latest.zip).
+[offline download](https://shioyadan.github.io/kuroko2/kuroko-latest.tar.gz).
 For build instructions and development details, see the [development guide](docs/development.md).
 
 
