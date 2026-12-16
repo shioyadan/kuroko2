@@ -654,7 +654,7 @@ class HttpTests(GitFixture):
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.addCleanup(self.stop_server)
-        self.host = "127.0.0.1:" + str(self.server.server_port)
+        self.host = f"kuroko2.localhost:{self.server.server_port}"
         self.origin = "http://" + self.host
         self.session = self.bridge.session
 
@@ -666,7 +666,7 @@ class HttpTests(GitFixture):
     def request(self, method, path, body=None, headers=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
         try:
-            connection.request(method, path, body=body, headers=headers or {})
+            connection.request(method, path, body=body, headers={"Host": self.host, **(headers or {})})
             response = connection.getresponse()
             return response.status, dict(response.getheaders()), response.read()
         finally:
@@ -698,6 +698,14 @@ class HttpTests(GitFixture):
                 self.assertEqual(self.request("GET", path, headers={"X-Kuroko-Session": self.session})[0], 404)
 
     def test_host_origin_and_session_validation_prevents_cross_site_changes(self):
+        for name in ("localhost", "127.0.0.1", "other.localhost", "kuroko2.localhost.example"):
+            host = f"{name}:{self.server.server_port}"
+            with self.subTest(host=host):
+                headers = {"Host": host, "Origin": "http://" + host, "X-Kuroko-Session": self.session}
+                self.assertEqual(self.request("GET", "/", headers=headers)[0], 403)
+                self.assertEqual(self.request("GET", "/api/overleaf", headers=headers)[0], 403)
+                self.assertEqual(self.post("connect", {"url": str(self.remote)}, headers)[0], 403)
+                self.assertEqual(self.post("connect", {}, {"Origin": "http://" + host})[0], 403)
         for headers in [{"Host": "evil.example"}, {"Origin": "https://evil.example"}, {"Sec-Fetch-Site": "cross-site"}]:
             self.assertEqual(self.request("GET", "/api/overleaf", headers={"X-Kuroko-Session": self.session, **headers})[0], 403)
         for headers in [{"Origin": "https://evil.example"}, {"Origin": "null"},

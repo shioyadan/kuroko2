@@ -38,7 +38,9 @@ tar -xzf kuroko-latest.tar.gz
 
 After creating a PDF, click Upload to Overleaf and enter your project's Git URL. If your local Git is already authenticated, click Connect. Otherwise, generate a Git authentication token in [Overleaf account settings](https://www.overleaf.com/user/settings) and paste it into the token field.
 
-The browser sends the token to the launcher over unencrypted HTTP on your computer. Git keeps it in memory for eight hours after the last use or until you stop the launcher. Git connects to Overleaf over HTTPS.
+Your browser may offer to save the token for the user `git` on `kuroko2.localhost`. This dedicated hostname keeps kuroko 2 separate from other apps on `localhost`. Browser settings and history from a different hostname or port stay at the old address.
+
+The browser sends the token to the launcher over unencrypted HTTP on your computer. Git keeps its own copy in memory for eight hours after the last use or until you stop the launcher. Git connects to Overleaf over HTTPS.
 
 
 ## Known limitations and troubleshooting

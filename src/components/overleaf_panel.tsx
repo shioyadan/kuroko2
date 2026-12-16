@@ -173,7 +173,7 @@ export function OverleafPanel({ store, pdf, preview, fileName, conversionBusy, o
             <p>Run <code>./kuroko2.sh</code> in your terminal, then open the full URL it prints, including the part after <code>#</code>.</p>
             <p className="help-text">Keep the URL private. The launcher needs Python 3 and Git. On Windows, run it in WSL.</p>
         </div> : state.available === null ? <p className="help-text">Checking the local launcher…</p> : !state.url || state.needsToken ? <>
-            <form autoComplete="off" onSubmit={event => {
+            <form id="overleaf-connect" method="post" action="/api/overleaf/connect" onSubmit={event => {
                 event.preventDefault();
                 if (state.busy || !url.trim() || !token.current) return;
                 const value = token.current.value.trim();
@@ -188,10 +188,11 @@ export function OverleafPanel({ store, pdf, preview, fileName, conversionBusy, o
                     <label htmlFor="overleaf-token">Git authentication token (optional)</label>
                     <a href="https://www.overleaf.com/user/settings" target="_blank" rel="noopener noreferrer">Generate a token ↗</a>
                 </div>
-                <input id="overleaf-token" type="password" ref={token} autoComplete="off" spellCheck={false}
+                <input type="text" name="username" autoComplete="username" value="git" readOnly hidden />
+                <input id="overleaf-token" type="password" name="password" ref={token} autoComplete="current-password" spellCheck={false}
                     placeholder="Leave blank to use existing Git credentials" maxLength={4096} disabled={state.busy}
                     aria-describedby="overleaf-token-help" />
-                <p id="overleaf-token-help" className="help-text">The launcher keeps your token in memory for 8 hours after last use or until it stops.</p>
+                <p id="overleaf-token-help" className="help-text">Git caches your token in memory for up to 8 hours after use. Your browser may offer to save it for kuroko2.localhost.</p>
                 {state.recentProjects.length > 0 && <section className="overleaf-recent" aria-label="Recent projects">
                     <h3>Recent projects</h3>
                     <ul>{state.recentProjects.map(recent => <RecentProject key={recent.url} project={recent} busy={state.busy}

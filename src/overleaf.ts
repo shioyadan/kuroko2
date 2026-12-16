@@ -44,10 +44,9 @@ class BridgeError extends Error {
     constructor(message: string, readonly code: string) { super(message); }
 }
 
-// Only the launcher's random key survives a reload in this tab. Overleaf
-// credentials never go into browser storage or the store snapshot.
+// Kuroko stores only the launch key here. The browser manages saved passwords.
 function launcherSession(): string {
-    if (location.protocol !== "http:" || !["127.0.0.1", "localhost"].includes(location.hostname)) return "";
+    if (location.protocol !== "http:" || location.hostname !== "kuroko2.localhost") return "";
     const key = /^#kuroko=([a-f0-9]{64})$/.exec(location.hash)?.[1];
     if (key) history.replaceState(history.state, "", location.pathname + location.search);
     try {
@@ -183,9 +182,9 @@ export class OverleafStore {
                     needsToken: this.state.needsToken || (error instanceof BridgeError && error.code === "authentication") });
                 console.error(`Overleaf: ${message}`);
             }
-            // Fetch may have advanced the repository before reporting a conflict.
-            // Read its current local snapshot without another network operation.
-            if (this.session) {
+            // Refresh a connected project's snapshot after a possible conflict.
+            // Chrome can mistake a successful GET after a failed login for a successful login.
+            if (this.session && this.state.url && !this.state.needsToken) {
                 try { this.project(await (await this.request("")).json()); } catch { /* Keep the useful original error. */ }
             }
         }).finally(() => {

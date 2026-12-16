@@ -8,7 +8,7 @@ const { chromium } = require("playwright-core");
 const root = path.resolve(__dirname, "..");
 const index = path.join(root, "dist-web/index.html");
 const work = path.join(root, "work");
-const origin = "http://127.0.0.1:30080";
+const origin = "http://kuroko2.localhost:30080";
 const projectUrl = "https://git.overleaf.com/0123456789abcdef01234567";
 const projectName = "図版 / Paper figures";
 const otherProjectUrl = "https://git.overleaf.com/abcdef0123456789abcdef01";
@@ -136,7 +136,9 @@ async function fixture(context) {
             const request = route.request();
             const url = new URL(request.url());
             assert.ok(!request.url().includes(token));
-            if (url.origin === origin && url.pathname === "/") return await route.fulfill({ contentType: "text/html", path: index });
+            if (url.pathname === "/" && [origin, "http://localhost:30080"].includes(url.origin)) {
+                return await route.fulfill({ contentType: "text/html", path: index });
+            }
             if (url.origin !== origin || !url.pathname.startsWith("/api/overleaf")) {
                 state.unexpected.push(request.url());
                 return await route.abort();
@@ -159,7 +161,7 @@ async function fixture(context) {
                     const payload = request.postDataJSON();
                     const target = payload.url.replace("https://git@", "https://");
                     assert.ok(state.projects.has(target));
-                    if (payload.token) {
+                    if (payload.token && payload.token !== "rejected-fixture") {
                         state.tokenSubmissions++;
                         assert.equal(payload.token, token);
                         state.requireToken = false;
@@ -238,6 +240,11 @@ async function fixture(context) {
         const page = await context.newPage();
         const errors = [];
         page.on("pageerror", error => errors.push(error.message));
+        await page.goto(launchUrl.replace("kuroko2.localhost", "localhost"));
+        const otherHost = await openPanel(page, true);
+        assert.equal(await otherHost.locator("input[type=password]").count(), 0);
+        assert.equal(await page.evaluate(() => sessionStorage.getItem("kuroko.launcher")), null);
+        await closePanel(otherHost);
         await page.goto(origin + "/");
         const locked = await openPanel(page, true);
         assert.equal(await locked.locator('input[type=password]').count(), 0);
@@ -262,6 +269,11 @@ async function fixture(context) {
         const urlField = panel.getByLabel("Overleaf Git URL", { exact: true });
         const tokenField = panel.getByLabel("Git authentication token (optional)", { exact: true });
         assert.equal(await tokenField.getAttribute("type"), "password");
+        assert.equal(await tokenField.getAttribute("autocomplete"), "current-password");
+        const username = panel.locator('form input[autocomplete="username"]');
+        assert.equal(await username.inputValue(), "git");
+        assert.ok(await username.isHidden());
+        assert.equal(await tokenField.evaluate(input => input.form.method), "post");
         await tokenField.fill(token);
         await urlField.fill("https://git:secret@git.overleaf.com/0123456789abcdef01234567");
         await panel.getByRole("button", { name: "Connect", exact: true }).click();
@@ -519,8 +531,14 @@ async function fixture(context) {
         const transientPanel = await openPanel(transientPage);
         transientApi.requireToken = true;
         await transientPanel.getByLabel("Overleaf Git URL").fill(projectUrl);
+        await transientPanel.locator('input[type=password]').fill("rejected-fixture");
+        const beforeLogin = transientApi.requests.length;
         await transientPanel.getByRole("button", { name: "Connect", exact: true }).click();
         await transientPanel.getByRole("alert").filter({ hasText: "could not authenticate" }).waitFor();
+        await transientPage.waitForFunction(() => document.activeElement?.id === "overleaf-token");
+        assert.equal(await transientPanel.locator('input[type=password]').inputValue(), "");
+        assert.deepEqual(transientApi.requests.slice(beforeLogin).map(r => r.action), ["/connect"],
+            "a failed login is not followed by a successful request that could trigger password saving");
         await transientPanel.locator('input[type=password]').fill(token);
         await connect(transientPanel);
         await setDestination(transientPanel, "session-only.pdf");

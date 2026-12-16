@@ -51,7 +51,7 @@ class LauncherTests(unittest.TestCase):
 
             def read_url():
                 for line in process.stdout:
-                    match = re.fullmatch(rb"kuroko 2 URL: http://127\.0\.0\.1:(\d+)/#kuroko=([0-9a-f]{64})\n", line)
+                    match = re.fullmatch(rb"kuroko 2 URL: http://kuroko2\.localhost:(\d+)/#kuroko=([0-9a-f]{64})\n", line)
                     if match:
                         startup.put((int(match[1]), match[2].decode("ascii")))
                         return
@@ -69,13 +69,14 @@ class LauncherTests(unittest.TestCase):
                     self.assertEqual(reserved.getsockname()[1], requested_port)
                 else:
                     self.assertEqual(port, requested_port)
+                host = {"Host": f"kuroko2.localhost:{port}"}
                 connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-                connection.request("GET", "/api/overleaf")
+                connection.request("GET", "/api/overleaf", headers=host)
                 response = connection.getresponse()
                 self.assertEqual(response.status, 403)
                 self.assertNotIn(session.encode(), response.read())
                 connection.close()
-                connection.request("GET", "/api/overleaf", headers={"X-Kuroko-Session": session})
+                connection.request("GET", "/api/overleaf", headers={**host, "X-Kuroko-Session": session})
                 response = connection.getresponse()
                 snapshot = json.loads(response.read())
                 connection.close()
@@ -84,7 +85,7 @@ class LauncherTests(unittest.TestCase):
                 self.assertNotIn("session", snapshot)
                 self.assertIsNone(snapshot["url"])
                 connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-                connection.request("GET", "/")
+                connection.request("GET", "/", headers=host)
                 response = connection.getresponse()
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.read(), html)

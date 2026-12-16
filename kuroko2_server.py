@@ -29,6 +29,7 @@ MAX_PDF_BYTES = 50 * 1024 * 1024
 MAX_JSON_BYTES = 16 * 1024
 GIT_TIMEOUT_SECONDS = 120
 API_VERSION = "kuroko-overleaf-v2"
+LAUNCHER_HOST = "kuroko2.localhost"
 FILE_MODES = ("100644", "100755")
 DIRECTORY_MODE = "040000"
 
@@ -585,12 +586,11 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, json.dumps(value).encode("utf-8"))
 
     def _validate_request(self, public=False):
-        host = self.headers.get("Host", "")
-        if host not in self.server.hosts:
+        if self.headers.get_all("Host") != [self.server.host]:
             raise BridgeError("Invalid local server host.", "forbidden", 403)
-        origin = self.headers.get("Origin")
+        origins = self.headers.get_all("Origin")
         # Same-origin GET requests often omit Origin. POST must always match.
-        if (self.command == "POST" or origin is not None) and origin != "http://" + host:
+        if (self.command == "POST" or origins) and origins != [self.server.origin]:
             raise BridgeError("Only this local app can access the Git bridge.", "forbidden", 403)
         if self.headers.get("Sec-Fetch-Site") == "cross-site":
             raise BridgeError("Cross-site requests are not allowed.", "forbidden", 403)
@@ -684,10 +684,9 @@ class LocalServer(ThreadingHTTPServer):
         self.index_file = index_file
         self.bridge = bridge
         super().__init__(("127.0.0.1", port), Handler)
-        self.hosts = {f"127.0.0.1:{self.server_port}", f"localhost:{self.server_port}"}
-        if self.server_port == 80:
-            self.hosts.update(("127.0.0.1", "localhost"))
-        self.launch_url = f"http://127.0.0.1:{self.server_port}/#kuroko={bridge.session}"
+        self.host = LAUNCHER_HOST if self.server_port == 80 else f"{LAUNCHER_HOST}:{self.server_port}"
+        self.origin = f"http://{self.host}"
+        self.launch_url = f"{self.origin}/#kuroko={bridge.session}"
 
     def server_close(self):
         super().server_close()
