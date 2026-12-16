@@ -7,8 +7,7 @@ import { canonicalProjectUrl, loadOverleafHistory, MAX_OVERLEAF_HISTORY, MAX_REC
 
 export interface OverleafFile { readonly path: string; readonly oid: string; readonly size: number }
 interface Project {
-    api: "kuroko-overleaf-v1";
-    session: string;
+    api: "kuroko-overleaf-v2";
     url: string | null;
     files: OverleafFile[];
     folders?: string[];
@@ -16,6 +15,7 @@ interface Project {
 }
 export interface OverleafSnapshot {
     readonly available: boolean | null;
+    readonly needsToken: boolean;
     readonly url: string | null;
     readonly files: readonly OverleafFile[];
     readonly folders: readonly string[];
@@ -33,7 +33,7 @@ export interface OverleafSnapshot {
 type Upload = { readonly path: string; readonly pdf: Uint8Array<ArrayBuffer>; readonly preview: string | null; readonly memory: FigureMemory | null };
 type Action =
     | { type: "PROBE" | "INIT" | "REFRESH" | "DISCONNECT" | "DOWNLOAD" | "CONFIRM_UPLOAD" | "DISMISS_CONFIRM" | "CANCEL" }
-    | { type: "CONNECT"; url: string }
+    | { type: "CONNECT"; url: string; token?: string }
     | { type: "FORGET_PROJECT"; url: string }
     | { type: "RENAME_PROJECT"; url: string; name: string }
     | { type: "SET_FIGURE"; memory: FigureMemory | null }
@@ -44,14 +44,26 @@ class BridgeError extends Error {
     constructor(message: string, readonly code: string) { super(message); }
 }
 
-/** URL-only client. Credentials stay with the local Git credential helper. */
+// Only the launcher's random key survives a reload in this tab. Overleaf
+// credentials never go into browser storage or the store snapshot.
+function launcherSession(): string {
+    if (location.protocol !== "http:" || !["127.0.0.1", "localhost"].includes(location.hostname)) return "";
+    const key = /^#kuroko=([a-f0-9]{64})$/.exec(location.hash)?.[1];
+    if (key) history.replaceState(history.state, "", location.pathname + location.search);
+    try {
+        if (key) sessionStorage.setItem("kuroko.launcher", key);
+        else return sessionStorage.getItem("kuroko.launcher") ?? "";
+    } catch { /* Storage may be disabled. The current page still has the key. */ }
+    return key ?? "";
+}
+
 export class OverleafStore {
     private state: OverleafSnapshot = {
-        available: null, url: null, files: [], folders: [], recentProjects: [], historyPersistent: true,
+        available: null, needsToken: false, url: null, files: [], folders: [], recentProjects: [], historyPersistent: true,
         suggestions: [], savedRevision: 0, lastSavedPath: null,
         busy: false, status: "", error: "", remote: null, confirmation: null
     };
-    private session = "";
+    private session = launcherSession();
     private operation: { id: string; controller: AbortController; rendering: boolean } | null = null;
     private figure: FigureMemory | null = null;
     private history: readonly OverleafSavedFigure[] = [];
@@ -98,30 +110,34 @@ export class OverleafStore {
         this.publish({ recentProjects });
         try { writeRecentProjects(recentProjects); } catch (error) { this.historyError(error); }
     }
+    private unavailable(): void {
+        this.publish({ available: false, needsToken: false, url: null, files: [], folders: [], remote: null,
+            confirmation: null, suggestions: [], error: "", status: "" });
+    }
     private probe(): Promise<void> {
         if (this.probing) return this.probing;
-        if (!/^https?:$/.test(location.protocol) || !["127.0.0.1", "localhost", "[::1]"].includes(location.hostname)) {
-            this.publish({ available: false, status: "Overleaf needs the local launcher.", error: "" });
+        if (!this.session) {
+            this.unavailable();
             return Promise.resolve();
         }
         // This only reads local process state. Never clone/fetch a project on startup.
         this.probing = (async () => {
             try {
-                this.project(await (await this.request("", {}, true)).json());
+                this.project(await (await this.request("")).json());
                 await this.ensureHistory();
                 if (this.state.url) this.rememberProject(this.state.url);
-                this.publish({ status: this.state.url ? "Overleaf project connected." : "Choose an Overleaf project to continue." });
+                this.publish({ status: this.state.needsToken ? "Reconnect to Overleaf to continue."
+                    : this.state.url ? "Overleaf project connected." : "Choose an Overleaf project to continue." });
             } catch {
-                this.publish({ available: false, url: null, files: [], folders: [], remote: null, suggestions: [], error: "", status: "Overleaf needs the local launcher." });
+                this.unavailable();
             }
         })().finally(() => { this.probing = null; });
         return this.probing;
     }
     private project(value: Project): void {
-        if (value.api !== "kuroko-overleaf-v1" || typeof value.session !== "string" || !Array.isArray(value.files)) {
+        if (value.api !== "kuroko-overleaf-v2" || !Array.isArray(value.files)) {
             throw new Error("Open the URL printed by ./kuroko2.sh to use Overleaf.");
         }
-        this.session = value.session;
         const changedProject = canonicalProjectUrl(this.state.url) !== canonicalProjectUrl(value.url);
         if (changedProject) this.clearConfirmation();
         const remote = this.state.remote;
@@ -129,14 +145,19 @@ export class OverleafStore {
             remote: !changedProject && remote && value.files.some(file => file.path === remote.path && file.oid === remote.oid) ? remote : null });
         this.updateSuggestions();
     }
-    private async request(path: string, init: RequestInit = {}, bootstrap = false): Promise<Response> {
+    private async request(path: string, init: RequestInit = {}): Promise<Response> {
         const response = await fetch(`/api/overleaf${path}`, {
-            ...init, credentials: "same-origin", cache: "no-store",
-            headers: { ...(!bootstrap ? { "X-Kuroko-Session": this.session } : {}),
+            ...init, credentials: "omit", cache: "no-store", mode: "same-origin", redirect: "error",
+            headers: { "X-Kuroko-Session": this.session,
                 ...(this.operation ? { "X-Kuroko-Operation": this.operation.id } : {}), ...init.headers }
         });
         if (!response.ok) {
             const value = await response.json().catch(() => null) as { error?: string; code?: string } | null;
+            if (value?.code === "session") {
+                this.session = "";
+                try { sessionStorage.removeItem("kuroko.launcher"); } catch { /* Storage may be disabled. */ }
+                this.unavailable();
+            }
             throw new BridgeError(value?.error ?? "The local Overleaf server is unavailable. Run ./kuroko2.sh and reopen its URL.", value?.code ?? "unavailable");
         }
         return response;
@@ -151,19 +172,21 @@ export class OverleafStore {
         this.publish({ busy: true, error: "", status });
         console.info(status);
         void task().catch(async error => {
+            if (error instanceof BridgeError && error.code === "session") return;
             const cancelled = (error instanceof BridgeError && error.code === "cancelled") || (error instanceof DOMException && error.name === "AbortError");
             if (cancelled) {
                 this.publish({ status: "Overleaf operation cancelled. Refresh before retrying an upload.", error: "" });
                 console.info(this.state.status);
             } else {
                 const message = error instanceof Error ? error.message : String(error);
-                this.publish({ error: message, status: "Overleaf operation failed." });
+                this.publish({ error: message, status: "Overleaf operation failed.",
+                    needsToken: this.state.needsToken || (error instanceof BridgeError && error.code === "authentication") });
                 console.error(`Overleaf: ${message}`);
             }
             // Fetch may have advanced the repository before reporting a conflict.
             // Read its current local snapshot without another network operation.
             if (this.session) {
-                try { this.project(await (await this.request("", {}, true)).json()); } catch { /* Keep the useful original error. */ }
+                try { this.project(await (await this.request("")).json()); } catch { /* Keep the useful original error. */ }
             }
         }).finally(() => {
             this.operation = null;
@@ -178,7 +201,10 @@ export class OverleafStore {
             return;
         }
         if (action.type === "PROBE") {
-            if (this.state.available === null) void this.probe();
+            // Opening a new launch URL in an existing tab may only change its fragment.
+            if (location.hash.startsWith("#kuroko=")) this.session = launcherSession();
+            else if (this.state.available !== null) return;
+            void this.probe();
             return;
         }
         if (action.type === "CANCEL") {
@@ -216,10 +242,9 @@ export class OverleafStore {
                 }
                 this.clearConfirmation();
                 this.run("Connecting to Overleaf…", async () => {
-                    await this.ensureHistory();
-                    this.project(await this.json("/connect", { url }));
+                    this.project(await this.json("/connect", { url, token: action.token }));
                     if (this.state.url) this.rememberProject(this.state.url);
-                    this.publish({ remote: null, status: "Overleaf project connected." });
+                    this.publish({ remote: null, needsToken: false, status: "Overleaf project connected." });
                     console.info("Overleaf project connected.");
                 });
                 break;

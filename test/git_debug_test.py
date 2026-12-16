@@ -15,6 +15,61 @@ from kuroko2_server import BridgeError, GitFailure, OverleafBridge, debug_result
 
 
 class GitDebugTests(unittest.TestCase):
+    def test_launcher_cache_is_private_and_does_not_use_configured_helpers(self):
+        # Use Git's actual credential-cache and fill, but never make a network request.
+        with tempfile.TemporaryDirectory(prefix="kuroko-cache-test-") as directory:
+            root = Path(directory)
+            config = root / "gitconfig"
+            config.write_text(f"[credential]\n    helper = store --file={root / 'credentials'}\n")
+            bridge = OverleafBridge(cache_root=root / "projects")
+            self.addCleanup(bridge.close)
+            token = "private-test-value"
+            url = "https://git.overleaf.com/" + "a" * 24
+            query = b"protocol=https\nhost=git.overleaf.com\nusername=git\n\n"
+            env = {"KUROKO_DEBUG": "1", "GIT_CONFIG_GLOBAL": str(config), "GIT_TRACE": str(root / "trace"),
+                   "GIT_ASKPASS": "/bin/false", "GIT_SSL_NO_VERIFY": "1"}
+            with patch.dict(os.environ, env), redirect_stderr(io.StringIO()) as log, \
+                    patch.object(bridge, "_connect_repository"), patch("subprocess.Popen", wraps=subprocess.Popen) as processes:
+                bridge.connect(url, token=token)
+                socket = Path(bridge._credentials.socket)
+                self.assertTrue(socket.is_socket())
+                self.assertEqual(socket.parent.stat().st_mode & 0o077, 0)
+                bridge.disconnect()
+                bridge.connect(url)
+                result = bridge._git("credential", "fill", repo=root, data=query)
+                self.assertIn(b"password=" + token.encode() + b"\n", result)
+                bridge._git("credential", "approve", repo=root, data=result)
+                with self.assertRaises(GitFailure):
+                    bridge._git("credential", "fill", repo=root, data=query.replace(b"git.overleaf.com", b"example.invalid"))
+                bridge.close()
+                self.assertFalse(socket.parent.exists())
+                for call in processes.call_args_list:
+                    self.assertNotIn(token, str(call.args))
+                    self.assertNotIn(token, str(call.kwargs["env"]))
+                    self.assertNotIn("GIT_ASKPASS", call.kwargs["env"])
+                    self.assertNotIn("GIT_SSL_NO_VERIFY", call.kwargs["env"])
+            self.assertFalse((root / "credentials").exists())
+            self.assertFalse((root / "trace").exists())
+            self.assertNotIn(token, log.getvalue())
+
+    def test_failed_token_is_discarded_and_private_stderr_is_never_logged(self):
+        token = "private-test-value"
+        with tempfile.TemporaryDirectory() as directory:
+            bridge = OverleafBridge(cache_root=Path(directory) / "projects")
+            self.addCleanup(bridge.close)
+            process = Mock(returncode=128)
+            process.communicate.return_value = (b"", f"Authentication failed for {token}".encode())
+            with patch.dict(os.environ, {"KUROKO_DEBUG": "1"}), redirect_stderr(io.StringIO()) as log, \
+                    patch("kuroko2_server.TokenCache._command") as cache, \
+                    patch("kuroko2_server.subprocess.Popen", return_value=process):
+                with self.assertRaises(BridgeError) as error:
+                    bridge.connect("https://git.overleaf.com/" + "a" * 24, token=token)
+            self.assertEqual(error.exception.code, "authentication")
+            self.assertNotIn(token, str(error.exception))
+            self.assertNotIn(token, log.getvalue())
+            self.assertEqual([call.args[0] for call in cache.call_args_list], ["store", "exit"])
+            self.assertIsNone(bridge._credentials)
+
     def test_inherited_askpass_works_with_terminal_prompts_disabled(self):
         with tempfile.TemporaryDirectory(prefix="kuroko-askpass-test-") as directory:
             helper = Path(directory) / "askpass.sh"

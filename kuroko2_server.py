@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, urlsplit
 MAX_PDF_BYTES = 50 * 1024 * 1024
 MAX_JSON_BYTES = 16 * 1024
 GIT_TIMEOUT_SECONDS = 120
-API_VERSION = "kuroko-overleaf-v1"
+API_VERSION = "kuroko-overleaf-v2"
 
 
 def redact_debug(text):
@@ -75,15 +75,57 @@ class GitFailure(Exception):
         self.stderr = stderr.decode("utf-8", "replace").lower()
 
 
+class TokenCache:
+    """One launcher-owned Git cache daemon. Only its socket lives on disk."""
+
+    def __init__(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="kuroko2-git-")
+        self.socket = os.path.join(self.directory.name, "socket")
+        self.options = ["--timeout=28800", "--socket=" + self.socket]
+
+    @staticmethod
+    def environment():
+        # Isolate browser credentials from inherited helpers, tracing, URL
+        # rewrites and TLS overrides. URL-only connections keep normal settings.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "SSH_ASKPASS"}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="https")
+        return env
+
+    def _command(self, action, data=b""):
+        return subprocess.run(
+            ["git", "credential-cache", *self.options, action], cwd=self.directory.name,
+            env=self.environment(), input=data, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=5, check=True,
+        )
+
+    def store(self, token):
+        try:
+            self._command("store", b"protocol=https\nhost=git.overleaf.com\nusername=git\npassword="
+                          + token.encode("ascii") + b"\n\n")
+        except (OSError, subprocess.SubprocessError):
+            raise BridgeError("Could not start Git's in-memory credential cache. Check your Git installation.",
+                              "cache_error", 500) from None
+
+    def close(self):
+        try:
+            self._command("exit")
+        except (OSError, subprocess.SubprocessError):
+            debug_log("Could not stop the private credential cache.")
+        finally:
+            self.directory.cleanup()
+
+
 class OverleafBridge:
     """One connected project, backed by reusable private bare clones in temp storage.
 
     Tests can override validate_url to use a local bare repository. Production
-    never accepts a local path, command, credential, or arbitrary remote host.
+    never accepts a local path, command, or arbitrary remote host.
     """
 
     def __init__(self, cache_root=None):
-        self.session = secrets.token_urlsafe(32)
+        self.session = secrets.token_hex(32)
+        self._credentials = None
         self._operation_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._active = None
@@ -147,7 +189,6 @@ class OverleafBridge:
                 folders.append(path)
             return {
                 "api": API_VERSION,
-                "session": self.session,
                 "url": self._url,
                 "files": [dict(file) for file in self._files],
                 "folders": sorted(folders),
@@ -211,17 +252,23 @@ class OverleafBridge:
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
-    @staticmethod
-    def _raise_git_error(error):
+    def _clear_token(self):
+        if self._credentials:
+            self._credentials.close()
+            self._credentials = None
+
+    def _raise_git_error(self, error):
         if any(text in error.stderr for text in (
-            "authentication", "could not read username", "could not read password",
-            "access denied", "not authorized", "repository not found", "403", "401",
+            "authentication failed", "could not read username", "could not read password",
+            "authentication required", "error: 401", "http 401",
         )):
+            self._clear_token()
             raise BridgeError(
-                "Git could not access this project. Check the URL, Overleaf Git access, "
-                "and the credentials saved by Git in the environment running kuroko2.sh.",
+                "Git could not authenticate. Enter an Overleaf Git authentication token and reconnect.",
                 "authentication", 502,
             ) from None
+        if any(text in error.stderr for text in ("access denied", "not authorized", "repository not found", "error: 403", "http 403")):
+            raise BridgeError("Check the project URL and your Overleaf Git access.", "project_access", 502) from None
         raise BridgeError(
             "Git could not complete the request. Check the connection and project access, then refresh.",
             "git_error", 502,
@@ -252,7 +299,8 @@ class OverleafBridge:
 
     def _git(self, *args, repo=None, data=None, env_extra=None):
         self._check_cancelled()
-        env = os.environ.copy()
+        private = self._credentials if args[0] in ("clone", "fetch", "push", "credential") else None
+        env = private.environment() if private else os.environ.copy()
         for name in (
             "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
             "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR",
@@ -270,6 +318,11 @@ class OverleafBridge:
             # Keep Git's automatic maintenance inside the per-project lock.
             "-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false",
         ]
+        if private:
+            command += [
+                "-c", "credential.helper=", "-c", "core.askPass=",
+                "-c", "credential.https://git.overleaf.com.helper=cache " + shlex.join(private.options),
+            ]
         if repo is not None or self._repo is not None:
             command += ["-C", str(repo if repo is not None else self._repo)]
         command += list(args)
@@ -295,7 +348,7 @@ class OverleafBridge:
             except subprocess.TimeoutExpired:
                 self._stop_process(process)
                 stdout, stderr = process.communicate()
-                debug_result(stdout, stderr, process.returncode, started, "timed out")
+                debug_result(stdout, b"" if private else stderr, process.returncode, started, "timed out")
                 raise BridgeError("Git timed out. Check the connection and try again.", "timeout", 504) from None
             finally:
                 with self._state_lock:
@@ -303,7 +356,8 @@ class OverleafBridge:
         except FileNotFoundError:
             debug_log("result: Git executable was not found")
             raise BridgeError("Git is not installed in the environment running kuroko2.sh.", "git_missing", 503) from None
-        debug_result(stdout, stderr, process.returncode, started, "cancelled" if self._cancelled.is_set() else "")
+        # An upstream error can echo arbitrary input, including a credential.
+        debug_result(stdout, b"" if private else stderr, process.returncode, started, "cancelled" if self._cancelled.is_set() else "")
         self._check_cancelled()
         if process.returncode:
             raise GitFailure(stderr)
@@ -363,40 +417,56 @@ class OverleafBridge:
             self._repo = self._branch = self._url = self._head = None
             self._files, self._entries = [], {}
 
-    def connect(self, url, operation=None):
+    def connect(self, url, operation=None, token=None):
         url = self.validate_url(url)
+        if token is not None and (not isinstance(token, str) or not re.fullmatch(r"[!-~]{1,4096}", token)):
+            raise BridgeError("Enter a valid Overleaf Git authentication token.", "invalid_token")
         with self._operation(operation):
             directory = self._cache_directory(url)
             repo = directory / "project.git"
             with self._lock_cache(directory):
-                branch = self._cached_branch(repo, url)
-                if branch:
-                    debug_log("cache: reusing " + str(repo))
-                    # Network failures leave a good cache intact, never trigger another clone.
-                    self._git("fetch", "--no-tags", "origin", "+" + branch + ":" + branch, repo=repo)
-                    inspected = self._inspect(repo, branch)
-                else:
-                    if repo.exists():
-                        debug_log("cache: rebuilding invalid repository " + str(repo))
-                        if self._repo == repo:
-                            self._clear_connection()
-                        shutil.rmtree(repo)
-                    debug_log("cache: cloning into " + str(repo))
-                    # Publish only a complete clone. Failure/cancellation removes the staging directory.
-                    with tempfile.TemporaryDirectory(dir=directory, prefix="clone-") as temporary:
-                        staged = Path(temporary) / "project.git"
-                        self._git("clone", "--bare", "--", url, str(staged), repo=temporary)
-                        branch = self._git("symbolic-ref", "HEAD", repo=staged).decode().strip()
-                        if not branch.startswith("refs/heads/"):
-                            raise BridgeError("The project has no default Git branch.", "git_error", 502)
-                        inspected = self._inspect(staged, branch)
-                        self._check_cancelled()
-                        staged.rename(repo)
-                self._check_cancelled()
-                with self._state_lock:
-                    self._repo, self._branch, self._url = repo, branch, url
-                    self._head, self._entries, self._files = inspected
+                if token is not None:
+                    self._clear_token()
+                    self._credentials = TokenCache()
+                try:
+                    if token is not None:
+                        self._credentials.store(token)
+                    self._connect_repository(repo, url)
+                except Exception:
+                    if token is not None:
+                        self._clear_token()
+                    raise
             return self.snapshot()
+
+    def _connect_repository(self, repo, url):
+        directory = repo.parent
+        branch = self._cached_branch(repo, url)
+        if branch:
+            debug_log("cache: reusing " + str(repo))
+            # Network failures leave a good cache intact, never trigger another clone.
+            self._git("fetch", "--no-tags", "origin", "+" + branch + ":" + branch, repo=repo)
+            inspected = self._inspect(repo, branch)
+        else:
+            if repo.exists():
+                debug_log("cache: rebuilding invalid repository " + str(repo))
+                if self._repo == repo:
+                    self._clear_connection()
+                shutil.rmtree(repo)
+            debug_log("cache: cloning into " + str(repo))
+            # Publish only a complete clone. Failure/cancellation removes the staging directory.
+            with tempfile.TemporaryDirectory(dir=directory, prefix="clone-") as temporary:
+                staged = Path(temporary) / "project.git"
+                self._git("clone", "--bare", "--", url, str(staged), repo=temporary)
+                branch = self._git("symbolic-ref", "HEAD", repo=staged).decode().strip()
+                if not branch.startswith("refs/heads/"):
+                    raise BridgeError("The project has no default Git branch.", "git_error", 502)
+                inspected = self._inspect(staged, branch)
+                self._check_cancelled()
+                staged.rename(repo)
+        self._check_cancelled()
+        with self._state_lock:
+            self._repo, self._branch, self._url = repo, branch, url
+            self._head, self._entries, self._files = inspected
 
     def refresh(self, operation=None):
         with self._operation(operation, repository=True):
@@ -524,6 +594,7 @@ class OverleafBridge:
                 self._stop_process(self._process)
         with self._operation_lock:
             self._clear_connection()
+            self._clear_token()
 
 
 def make_server(index_file, port=0, bridge=None):
@@ -549,7 +620,7 @@ def make_server(index_file, port=0, bridge=None):
         def _json(self, value, status=200):
             self._send(status, json.dumps(value).encode("utf-8"))
 
-        def _validate_request(self, bootstrap=False):
+        def _validate_request(self, public=False):
             host = self.headers.get("Host", "")
             port = self.server.server_address[1]
             hosts = {"127.0.0.1:" + str(port), "localhost:" + str(port)}
@@ -558,14 +629,15 @@ def make_server(index_file, port=0, bridge=None):
             if host not in hosts:
                 raise BridgeError("Invalid local server host.", "forbidden", 403)
             origin = self.headers.get("Origin")
-            if origin is not None and origin != "http://" + host:
+            # Same-origin GET requests often omit Origin. POST must always match.
+            if (self.command == "POST" or origin is not None) and origin != "http://" + host:
                 raise BridgeError("Only this local app can access the Git bridge.", "forbidden", 403)
             if self.headers.get("Sec-Fetch-Site") == "cross-site":
                 raise BridgeError("Cross-site requests are not allowed.", "forbidden", 403)
-            if not bootstrap and not hmac.compare_digest(
+            if not public and not hmac.compare_digest(
                 self.headers.get("X-Kuroko-Session", "").encode("utf-8"), bridge.session.encode("ascii")
             ):
-                raise BridgeError("The local server restarted. Reopen the Overleaf panel.", "session", 403)
+                raise BridgeError("Open the full URL printed by the running kuroko2.sh.", "session", 403)
 
         def _body(self, content_type, limit):
             if self.headers.get("Transfer-Encoding"):
@@ -595,10 +667,10 @@ def make_server(index_file, port=0, bridge=None):
         def _dispatch(self):
             url = urlsplit(self.path)
             path = url.path
-            bootstrap = self.command in ("GET", "HEAD") and path in ("/", "/index.html", "/api/overleaf")
-            self._validate_request(bootstrap)
+            public = self.command in ("GET", "HEAD") and path in ("/", "/index.html")
+            self._validate_request(public)
             operation = self.headers.get("X-Kuroko-Operation")
-            if self.command in ("GET", "HEAD") and path in ("/", "/index.html"):
+            if public:
                 self._send(200, index_file.read_bytes(), "text/html; charset=utf-8")
                 return
             if self.command == "GET" and path == "/api/overleaf":
@@ -628,7 +700,7 @@ def make_server(index_file, port=0, bridge=None):
             ):
                 data = self._json_body()
                 if path.endswith("/connect"):
-                    value = bridge.connect(data.get("url"), operation)
+                    value = bridge.connect(data.get("url"), operation, token=data.get("token"))
                 elif path.endswith("/refresh"):
                     value = bridge.refresh(operation)
                 elif path.endswith("/disconnect"):
@@ -657,6 +729,11 @@ def make_server(index_file, port=0, bridge=None):
 
     class Server(ThreadingHTTPServer):
         daemon_threads = True
+
+        @property
+        def launch_url(self):
+            # The browser removes the fragment before sending any HTTP request.
+            return f"http://127.0.0.1:{self.server_port}/#kuroko={bridge.session}"
 
         def server_close(self):
             super().server_close()
@@ -689,6 +766,7 @@ def main():
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
     try:
         server = make_available_server(args.index, args.port)
     except OSError as error:
@@ -696,7 +774,8 @@ def main():
     with server:
         if server.server_port != args.port:
             print(f"Port {args.port} is in use; using port {server.server_port}.", flush=True)
-        print(f"kuroko 2 URL: http://127.0.0.1:{server.server_port}/", flush=True)
+        print(f"kuroko 2 URL: {server.launch_url}", flush=True)
+        print("Keep this URL private. It grants access to this launcher's Git connection.", flush=True)
         print("Press Ctrl+C to stop the server.", flush=True)
         if os.environ.get("KUROKO_DEBUG") == "1":
             print("Git debugging is enabled. Commands and results appear in this terminal.", flush=True)

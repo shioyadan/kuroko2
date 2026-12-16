@@ -14,8 +14,8 @@ make production
 Open `dist-web/index.html` to use the standalone build. For live reload during
 development, run `make serve` and open http://127.0.0.1:8080/.
 
-To test Overleaf, run `./kuroko2.sh` after building and open the URL it prints.
-The launcher needs Python 3 and Git configured for Overleaf. Set `KUROKO_PORT`
+To test Overleaf, run `./kuroko2.sh` after building and open the full private URL it prints.
+The launcher needs Python 3 and Git. Set `KUROKO_PORT`
 to change the starting port (30080) or `KUROKO_DEBUG=1` to log Git commands.
 
 ## Tests

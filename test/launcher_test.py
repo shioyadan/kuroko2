@@ -51,17 +51,18 @@ class LauncherTests(unittest.TestCase):
 
             def read_url():
                 for line in process.stdout:
-                    match = re.fullmatch(rb"kuroko 2 URL: http://127\.0\.0\.1:(\d+)/\n", line)
+                    match = re.fullmatch(rb"kuroko 2 URL: http://127\.0\.0\.1:(\d+)/#kuroko=([0-9a-f]{64})\n", line)
                     if match:
-                        startup.put(int(match[1]))
+                        startup.put((int(match[1]), match[2].decode("ascii")))
                         return
                 startup.put(None)
 
             reader = threading.Thread(target=read_url, daemon=True)
             reader.start()
             try:
-                port = startup.get(timeout=10)
-                self.assertIsNotNone(port, "Bundled launcher exited without a URL")
+                result = startup.get(timeout=10)
+                self.assertIsNotNone(result, "Bundled launcher exited without a URL")
+                port, session = result
                 if occupied:
                     self.assertGreater(port, requested_port)
                     self.assertLessEqual(port, 65535)
@@ -71,10 +72,16 @@ class LauncherTests(unittest.TestCase):
                 connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
                 connection.request("GET", "/api/overleaf")
                 response = connection.getresponse()
+                self.assertEqual(response.status, 403)
+                self.assertNotIn(session.encode(), response.read())
+                connection.close()
+                connection.request("GET", "/api/overleaf", headers={"X-Kuroko-Session": session})
+                response = connection.getresponse()
                 snapshot = json.loads(response.read())
                 connection.close()
                 self.assertEqual(response.status, 200)
-                self.assertEqual(snapshot["api"], "kuroko-overleaf-v1")
+                self.assertEqual(snapshot["api"], "kuroko-overleaf-v2")
+                self.assertNotIn("session", snapshot)
                 self.assertIsNone(snapshot["url"])
                 connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
                 connection.request("GET", "/")

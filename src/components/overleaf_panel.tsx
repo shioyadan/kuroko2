@@ -69,6 +69,7 @@ function RecentProject({ project, busy, selected, onSelect, onRename, onForget }
 export function OverleafPanel({ store, pdf, preview, fileName, conversionBusy, onClose }: Props) {
     const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
     const [url, setUrl] = useState(state.url ?? state.recentProjects[0]?.url ?? "");
+    const token = useRef<HTMLInputElement>(null);
     const [folder, setFolder] = useState("");
     const [name, setName] = useState(pdfFileName(fileName));
     const [selectedPath, setSelectedPath] = useState("");
@@ -82,6 +83,9 @@ export function OverleafPanel({ store, pdf, preview, fileName, conversionBusy, o
     const trimmedName = name.trim();
     const destination = inFolder(folder, trimmedName && !/\.pdf$/i.test(trimmedName) ? `${trimmedName}.pdf` : trimmedName);
 
+    useEffect(() => {
+        if (state.needsToken && !state.busy) token.current?.focus();
+    }, [state.needsToken, state.busy]);
     useEffect(() => {
         if (state.url) setUrl(state.url);
         else if (!urlEdited.current) setUrl(state.recentProjects[0]?.url ?? "");
@@ -147,12 +151,12 @@ export function OverleafPanel({ store, pdf, preview, fileName, conversionBusy, o
     // Preview the actual destination, including an existing path typed into the name field.
     useEffect(() => {
         // A failed upload may update the file list. Keep its error visible until a user action.
-        if (!state.url || !destinationFile || state.busy || state.error) return;
+        if (!state.url || state.needsToken || !destinationFile || state.busy || state.error) return;
         const key = `${state.url}\n${destinationFile.path}\n${destinationFile.oid}`;
         if (previewRequested.current === key) return;
         previewRequested.current = key;
         if (!remote) store.dispatch({ type: "SELECT", path: destinationFile.path });
-    }, [state.url, destinationFile, state.busy, state.error, remote, store]);
+    }, [state.url, state.needsToken, destinationFile, state.busy, state.error, remote, store]);
 
     return <div className="overleaf-panel"
         onDragStart={event => { event.preventDefault(); event.stopPropagation(); }}
@@ -166,20 +170,28 @@ export function OverleafPanel({ store, pdf, preview, fileName, conversionBusy, o
         {!state.historyPersistent && <p className="help-text" role="status">Recent projects and destinations are available for this session only.</p>}
         {state.available === false ? <div>
             <p>Overleaf is available when kuroko 2 is opened with its local launcher.</p>
-            <p>Run <code>./kuroko2.sh</code> in your terminal, then open the URL it prints. On Windows, run the launcher in WSL.</p>
-            <p className="help-text">The launcher uses Python 3 and Git. Configure Overleaf authentication in that Git installation before connecting.</p>
-            <button disabled={state.busy} onClick={() => store.dispatch({ type: "INIT" })}>Check connection</button>
-        </div> : state.available === null ? <p className="help-text">Checking the local launcher…</p> : !state.url ? <>
-            <form onSubmit={event => {
+            <p>Run <code>./kuroko2.sh</code> in your terminal, then open the full URL it prints, including the part after <code>#</code>.</p>
+            <p className="help-text">Keep the URL private. The launcher needs Python 3 and Git. On Windows, run it in WSL.</p>
+        </div> : state.available === null ? <p className="help-text">Checking the local launcher…</p> : !state.url || state.needsToken ? <>
+            <form autoComplete="off" onSubmit={event => {
                 event.preventDefault();
-                if (!state.busy && url.trim()) store.dispatch({ type: "CONNECT", url: url.trim() });
+                if (state.busy || !url.trim() || !token.current) return;
+                const value = token.current.value.trim();
+                token.current.value = "";
+                store.dispatch({ type: "CONNECT", url: url.trim(), token: value || undefined });
             }}>
-                <p>Choose an Overleaf project to save your PDF.</p>
                 <label htmlFor="overleaf-git-url">Overleaf Git URL</label>
                 <input id="overleaf-git-url" type="url" required autoFocus autoComplete="off" spellCheck={false}
                     placeholder="https://git.overleaf.com/your-project-id" value={url} disabled={state.busy}
                     onChange={event => { urlEdited.current = true; setUrl(event.target.value); }} />
-                <p className="help-text">Use your project’s Git URL. Authentication uses your local Git settings; do not include a token in the URL.</p>
+                <div className="overleaf-token-label">
+                    <label htmlFor="overleaf-token">Git authentication token (optional)</label>
+                    <a href="https://www.overleaf.com/user/settings" target="_blank" rel="noopener noreferrer">Generate a token ↗</a>
+                </div>
+                <input id="overleaf-token" type="password" ref={token} autoComplete="off" spellCheck={false}
+                    placeholder="Leave blank to use existing Git credentials" maxLength={4096} disabled={state.busy}
+                    aria-describedby="overleaf-token-help" />
+                <p id="overleaf-token-help" className="help-text">The launcher keeps your token in memory for 8 hours after last use or until it stops.</p>
                 {state.recentProjects.length > 0 && <section className="overleaf-recent" aria-label="Recent projects">
                     <h3>Recent projects</h3>
                     <ul>{state.recentProjects.map(recent => <RecentProject key={recent.url} project={recent} busy={state.busy}

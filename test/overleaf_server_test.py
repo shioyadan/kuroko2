@@ -330,8 +330,8 @@ class BridgeTests(GitFixture):
     def test_list_and_read_only_pdf_blobs(self):
         self.assertIsNone(self.bridge.snapshot()["url"])
         snapshot = self.connect()
-        self.assertEqual(snapshot["api"], "kuroko-overleaf-v1")
-        self.assertTrue(snapshot["session"])
+        self.assertEqual(snapshot["api"], "kuroko-overleaf-v2")
+        self.assertNotIn("session", snapshot)
         self.assertEqual({item["path"] for item in snapshot["files"]},
                          {"figures/existing.pdf", "figures/日本語 space.PDF"})
         self.assertEqual(snapshot["folders"], ["figures"])
@@ -636,7 +636,7 @@ class HttpTests(GitFixture):
         self.addCleanup(self.stop_server)
         self.host = "127.0.0.1:" + str(self.server.server_port)
         self.origin = "http://" + self.host
-        self.session = self.bridge.snapshot()["session"]
+        self.session = self.bridge.session
 
     def stop_server(self):
         self.server.shutdown()
@@ -657,14 +657,20 @@ class HttpTests(GitFixture):
         base.update(headers or {})
         return self.request("POST", "/api/overleaf/" + action, json.dumps(payload or {}), base)
 
-    def test_only_index_and_bootstrap_are_public(self):
+    def test_only_html_is_public_and_session_is_never_returned(self):
         for path in ["/", "/index.html"]:
             status, _, body = self.request("GET", path)
             self.assertEqual(status, 200)
             self.assertEqual(body, self.index.read_bytes())
         status, headers, body = self.request("GET", "/api/overleaf")
+        self.assertEqual(status, 403)
+        self.assertNotIn(self.session.encode(), body)
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
+        status, headers, body = self.request("GET", "/api/overleaf", headers={"X-Kuroko-Session": self.session})
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["session"], self.session)
+        self.assertNotIn(self.session.encode(), body)
+        self.assertNotIn("session", json.loads(body))
+        self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertNotIn("Access-Control-Allow-Origin", headers)
         for path in ["/paper.tex", "/../index.html", "/remote.git/config", "/api/unknown"]:
             with self.subTest(path=path):
@@ -672,15 +678,34 @@ class HttpTests(GitFixture):
                 self.assertEqual(self.request("GET", path, headers={"X-Kuroko-Session": self.session})[0], 404)
 
     def test_host_origin_and_session_validation_prevents_cross_site_changes(self):
-        self.assertEqual(self.request("GET", "/api/overleaf", headers={"Host": "evil.example"})[0], 403)
+        for headers in [{"Host": "evil.example"}, {"Origin": "https://evil.example"}, {"Sec-Fetch-Site": "cross-site"}]:
+            self.assertEqual(self.request("GET", "/api/overleaf", headers={"X-Kuroko-Session": self.session, **headers})[0], 403)
         for headers in [{"Origin": "https://evil.example"}, {"Origin": "null"},
+                        {"Origin": self.origin + "0"}, {"Sec-Fetch-Site": "cross-site"},
                         {"X-Kuroko-Session": "wrong"}, {"Host": "evil.example"}]:
             with self.subTest(headers=headers):
                 self.assertEqual(self.post("connect", {"url": str(self.remote)}, headers)[0], 403)
         status, _, _ = self.request("POST", "/api/overleaf/connect", b"{}",
                                     {"Origin": self.origin, "Content-Type": "application/json"})
         self.assertEqual(status, 403)
+        status, _, _ = self.request("POST", "/api/overleaf/connect", b"{}",
+                                    {"X-Kuroko-Session": self.session, "Content-Type": "application/json"})
+        self.assertEqual(status, 403)
         self.assertIsNone(self.bridge.snapshot()["url"])
+
+    def test_connect_passes_only_body_token_and_never_echoes_it(self):
+        token = "fixture-only-secret"
+        with patch.object(self.bridge, "connect", return_value=self.bridge.snapshot()) as connect:
+            status, _, response = self.post("connect", {"url": str(self.remote), "token": token})
+            self.assertEqual(status, 200)
+            connect.assert_called_once_with(str(self.remote), None, token=token)
+            self.assertNotIn(token.encode(), response)
+            self.assertNotIn(self.session.encode(), response)
+        for invalid in ("", token + "\nhost=other", token + "\r", token + "\x00", token * 240, 42, {}):
+            status, _, response = self.post("connect", {"url": str(self.remote), "token": invalid})
+            self.assertEqual(status, 400)
+            self.assertEqual(json.loads(response)["code"], "invalid_token")
+            self.assertNotIn(token.encode(), response)
 
     def test_json_validation_and_pdf_requests(self):
         status, _, _ = self.post("connect", {"url": str(self.remote)})

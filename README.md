@@ -28,7 +28,7 @@ kuroko 2 saves figures and charts you create in PowerPoint or Excel as PDFs you 
 
 Launch the offline app with `kuroko2.sh` to upload generated PDFs to an Overleaf project or preview and download PDFs already in the project. This feature requires Python 3 and Git.
 
-Run these commands in a terminal (WSL on Windows), then open the URL printed by the script in your browser. The hosted web app and an HTML file opened directly cannot connect to Overleaf.
+Run these commands in a terminal (WSL on Windows), then open the full URL printed by the script, including the part after `#`. Keep this URL private. It contains a key that changes each time you start the launcher.
 
 ```sh
 curl -fLO https://shioyadan.github.io/kuroko2/kuroko-latest.tar.gz
@@ -36,11 +36,9 @@ tar -xzf kuroko-latest.tar.gz
 ./kuroko-latest/kuroko2.sh
 ```
 
-Make sure Git can access your Overleaf project from the environment where you run the script. To cache your token for eight hours after successful authentication, run the following command.
+After creating a PDF, click Upload to Overleaf and enter your project's Git URL. If your local Git is already authenticated, click Connect. Otherwise, generate a Git authentication token in [Overleaf account settings](https://www.overleaf.com/user/settings) and paste it into the token field.
 
-```sh
-git config --global credential.https://git.overleaf.com.helper 'cache --timeout=28800'
-```
+The browser sends the token to the launcher over unencrypted HTTP on your computer. Git keeps it in memory for eight hours after the last use or until you stop the launcher. Git connects to Overleaf over HTTPS.
 
 
 ## Known limitations and troubleshooting

@@ -12,7 +12,9 @@ const origin = "http://127.0.0.1:30080";
 const projectUrl = "https://git.overleaf.com/0123456789abcdef01234567";
 const projectName = "図版 / Paper figures";
 const otherProjectUrl = "https://git.overleaf.com/abcdef0123456789abcdef01";
-const session = "browser-test-session";
+const session = "a1".repeat(32);
+const launchUrl = origin + "/#kuroko=" + session;
+const token = "fixture-git-token";
 const oldPath = "figures/old figure.pdf";
 const newPath = "figures/nested/current.pdf";
 const shape = content => `<svg xmlns="http://www.w3.org/2000/svg" width="192" height="96">${content}</svg>`;
@@ -119,13 +121,13 @@ async function history(page) {
 
 async function fixture(context) {
     const state = {
-        connected: null, unavailable: false, conflictNext: false, failNext: false,
-        holdRefresh: false, heldRefresh: null,
+        connected: null, unavailable: false, expiredSession: false, conflictNext: false, failNext: false,
+        holdRefresh: false, heldRefresh: null, requireToken: false, tokenSubmissions: 0,
         projects: new Map([[projectUrl, new Map()], [otherProjectUrl, new Map()]]),
         requests: [], uploads: [], unexpected: [], failures: []
     };
     const files = () => state.projects.get(state.connected);
-    const snapshot = extra => ({ api: "kuroko-overleaf-v1", session, url: state.connected,
+    const snapshot = extra => ({ api: "kuroko-overleaf-v2", url: state.connected,
         folders: state.connected ? ["empty", "figures", "figures/nested"] : [],
         files: state.connected ? [...files()].map(([path, bytes]) => ({ path, oid: oid(bytes), size: bytes.length })) : [], ...extra });
     const reply = (route, value, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(value) });
@@ -133,6 +135,7 @@ async function fixture(context) {
         try {
             const request = route.request();
             const url = new URL(request.url());
+            assert.ok(!request.url().includes(token));
             if (url.origin === origin && url.pathname === "/") return await route.fulfill({ contentType: "text/html", path: index });
             if (url.origin !== origin || !url.pathname.startsWith("/api/overleaf")) {
                 state.unexpected.push(request.url());
@@ -142,16 +145,26 @@ async function fixture(context) {
             const headers = request.headers();
             state.requests.push({ action, method: request.method(), headers });
             if (state.unavailable) return await reply(route, { error: "Not found", code: "not_found" }, 404);
+            assert.equal(headers["x-kuroko-session"], session);
+            if (state.expiredSession) return await reply(route, { code: "session", error: "Reopen the launch URL." }, 403);
+            assert.ok(!JSON.stringify(headers).includes(token));
+            if (action !== "/connect") assert.ok(!request.postDataBuffer()?.includes(token));
             if (action) {
-                assert.equal(headers["x-kuroko-session"], session);
                 assert.match(headers["x-kuroko-operation"], /^[\da-f-]{36}$/i);
             }
             switch (action) {
                 case "": return await reply(route, snapshot());
                 case "/connect": {
                     assert.equal(request.method(), "POST");
-                    const target = request.postDataJSON().url.replace("https://git@", "https://");
+                    const payload = request.postDataJSON();
+                    const target = payload.url.replace("https://git@", "https://");
                     assert.ok(state.projects.has(target));
+                    if (payload.token) {
+                        state.tokenSubmissions++;
+                        assert.equal(payload.token, token);
+                        state.requireToken = false;
+                    }
+                    if (state.requireToken) return await reply(route, { code: "authentication", error: "Git could not authenticate." }, 502);
                     state.connected = target;
                     return await reply(route, snapshot());
                 }
@@ -159,6 +172,7 @@ async function fixture(context) {
                     state.connected = null;
                     return await reply(route, snapshot());
                 case "/refresh":
+                    if (state.requireToken) return await reply(route, { code: "authentication", error: "Git could not authenticate." }, 502);
                     if (state.holdRefresh) { state.heldRefresh = { route, operation: headers["x-kuroko-operation"] }; return; }
                     return await reply(route, snapshot());
                 case "/cancel": {
@@ -225,7 +239,13 @@ async function fixture(context) {
         const errors = [];
         page.on("pageerror", error => errors.push(error.message));
         await page.goto(origin + "/");
+        const locked = await openPanel(page, true);
+        assert.equal(await locked.locator('input[type=password]').count(), 0);
+        await closePanel(locked);
+        assert.equal(api.requests.length, 0, "no bridge access without the launch key");
+        await page.goto(launchUrl);
         await uploadButton(page).waitFor();
+        assert.equal(page.url(), origin + "/", "the key is removed from the address bar");
         assert.equal(await uploadButton(page).isDisabled(), true, "upload requires a generated PDF");
         assert.equal(await connectionIndicator(page).count(), 0, "bridge availability alone is not a project connection");
         assert.ok(api.requests.length > 0 && api.requests.every(request => request.action === ""), "startup only checks the local bridge and never connects to Overleaf");
@@ -240,16 +260,34 @@ async function fixture(context) {
 
         let panel = await openPanel(page);
         const urlField = panel.getByLabel("Overleaf Git URL", { exact: true });
+        const tokenField = panel.getByLabel("Git authentication token (optional)", { exact: true });
+        assert.equal(await tokenField.getAttribute("type"), "password");
+        await tokenField.fill(token);
         await urlField.fill("https://git:secret@git.overleaf.com/0123456789abcdef01234567");
         await panel.getByRole("button", { name: "Connect", exact: true }).click();
         await panel.getByRole("alert").filter({ hasText: "Do not include a token" }).waitFor();
         assert.equal(api.requests.filter(request => request.action === "/connect").length, 0);
+        assert.equal(await tokenField.inputValue(), "");
         assert.ok(!(await page.evaluate(() => localStorage.getItem("kuroko.overleafProjects") || "")).includes("secret"));
         await connect(panel);
         await connected(page, "01234567…");
+        assert.equal(api.tokenSubmissions, 0, "configured credentials need no token");
+        api.requireToken = true;
+        await panel.getByRole("button", { name: "Refresh", exact: true }).click();
+        await panel.getByRole("alert").filter({ hasText: "could not authenticate" }).waitFor();
+        assert.equal(await connectionIndicator(page).count(), 0, "expired credentials do not show a connected project");
+        await page.waitForFunction(() => document.activeElement?.id === "overleaf-token");
+        assert.equal(await urlField.inputValue(), projectUrl);
+        await tokenField.fill(token);
+        await tokenField.press("Enter");
+        await settle(panel);
+        assert.equal(api.tokenSubmissions, 1);
+        await connected(page, "01234567…");
+        assert.ok(!(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).includes(token));
         assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("kuroko.overleafProjects"))), [{ url: projectUrl, name: "" }]);
         await panel.getByRole("button", { name: "Change project", exact: true }).click();
         await connectionIndicator(page).waitFor({ state: "detached" });
+        assert.equal(await tokenField.inputValue(), "");
         const beforeName = api.requests.length;
         await panel.getByRole("button", { name: `Name project ${projectUrl}`, exact: true }).click();
         const projectNameField = panel.getByLabel(`Project name for ${projectUrl}`, { exact: true });
@@ -345,6 +383,9 @@ async function fixture(context) {
         const beforeReload = api.requests.filter(request => request.action === "/connect").length;
         const reloadedPage = await context.newPage();
         await reloadedPage.goto(origin + "/");
+        await toolbar(reloadedPage).waitFor();
+        assert.equal(await uploadButton(reloadedPage).count(), 0, "another tab needs the full launch URL");
+        await reloadedPage.goto(launchUrl);
         await connected(reloadedPage, projectName);
         await reloadedPage.reload();
         await connected(reloadedPage, projectName);
@@ -472,15 +513,27 @@ async function fixture(context) {
         const transientApi = await fixture(transient);
         const transientPage = await transient.newPage();
         transientPage.on("pageerror", error => errors.push(error.message));
-        await transientPage.goto(origin + "/");
+        await transientPage.goto(launchUrl);
         await uploadButton(transientPage).waitFor();
         await paste(transientPage, currentSvg);
         const transientPanel = await openPanel(transientPage);
+        transientApi.requireToken = true;
+        await transientPanel.getByLabel("Overleaf Git URL").fill(projectUrl);
+        await transientPanel.getByRole("button", { name: "Connect", exact: true }).click();
+        await transientPanel.getByRole("alert").filter({ hasText: "could not authenticate" }).waitFor();
+        await transientPanel.locator('input[type=password]').fill(token);
         await connect(transientPanel);
         await setDestination(transientPanel, "session-only.pdf");
         await transientPanel.getByRole("button", { name: "Upload PDF", exact: true }).click();
         await saved(transientPage, transientPanel, "session-only.pdf");
         assert.equal(transientApi.projects.get(projectUrl).has("session-only.pdf"), true);
+        await openPanel(transientPage);
+        await settle(transientPanel);
+        transientApi.expiredSession = true;
+        await transientPanel.getByRole("button", { name: "Refresh", exact: true }).click();
+        await transientPanel.getByText(/Run .*kuroko2.sh/).waitFor();
+        assert.equal(await connectionIndicator(transientPage).count(), 0);
+        assert.equal(await transientPanel.locator('input[type=password]').count(), 0);
         assert.deepEqual(transientApi.failures, []);
 
         const offline = await browser.newContext();
@@ -499,12 +552,14 @@ async function fixture(context) {
         const unavailableApi = await fixture(unavailable);
         unavailableApi.unavailable = true;
         const unavailablePage = await unavailable.newPage();
-        await unavailablePage.goto(origin + "/");
+        await unavailablePage.goto(launchUrl);
         const unavailablePanel = await openPanel(unavailablePage, true);
         await unavailablePanel.getByText("Overleaf is available when kuroko 2 is opened with its local launcher.", { exact: true }).waitFor();
         assert.equal(await uploadButton(unavailablePage).count(), 0, "a plain localhost server does not expose the upload button");
         assert.equal(await connectionIndicator(unavailablePage).count(), 0);
         assert.deepEqual(api.unexpected, []);
+        assert.equal(api.tokenSubmissions, 1, "only explicit token entry sends the secret");
+        assert.ok(!JSON.stringify(await history(page)).includes(token));
         assert.deepEqual(api.failures, []);
         assert.deepEqual(errors, []);
         console.log("Overleaf browser smoke passed: toolbar availability, named connection history, folder picker, preview/download, project-scoped persistent suggestions, confirmed upload/conflict, cancellation, storage fallback and mobile layout.");

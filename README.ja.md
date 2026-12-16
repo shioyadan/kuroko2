@@ -28,7 +28,7 @@ kuroko 2 は、PowerPoint や Execel で描いた図やグラフを LaTeX から
 
 オフライン版を `kuroko2.sh` から起動すると、生成した PDF を Overleaf のプロジェクトにアップロードしたり、プロジェクト内の PDF をプレビュー・ダウンロードしたりできます。Python 3 と Git が必要です。
 
-ターミナル（Windows では WSL）で以下のコマンドを実行し、表示された URL をブラウザで開いてください。Web 版や、HTML を直接開いた場合は Overleaf に接続できません。
+ターミナル（Windows では WSL）で以下のコマンドを実行し、表示された URL を `#` 以降も含めてブラウザで開いてください。URL には起動ごとに変わる接続キーが含まれるので、他の人に共有しないでください。
 
 ```sh
 curl -fLO https://shioyadan.github.io/kuroko2/kuroko-latest.tar.gz
@@ -36,11 +36,9 @@ tar -xzf kuroko-latest.tar.gz
 ./kuroko-latest/kuroko2.sh
 ```
 
-この機能は、ローカルで動作する git コマンドを通じてファイルを操作します。したがって，ローカルで動作する git が Overleaf にアクセス可能な状態にしておいてください。以下のようなキャッシュ時間の設定変更を行うことで，一度認証されたトークンがキャッシュされるようになります。
+PDF を作成したら、Upload to Overleaf をクリックし、プロジェクトの Git URL を入力します。ローカルの Git で認証済みなら、そのまま Connect を押してください。認証が必要な場合は、[Overleaf のアカウント設定](https://www.overleaf.com/user/settings)で発行した Git 認証トークンを専用の欄に入力します。
 
-```
-git config --global credential.https://git.overleaf.com.helper 'cache --timeout=28800'
-```
+入力したトークンは、この PC 内で HTTP（暗号化なし）を使って起動スクリプトに渡され、Git がメモリ上に保持します。最後の使用から 8 時間後、またはスクリプトを終了すると消去されます。Overleaf との通信には HTTPS を使います。
 
 ## 制約・困ったとき
 

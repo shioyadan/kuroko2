@@ -4,6 +4,9 @@
 .overleaf-panel label { display: block; font-size: 12px; color: #52616e; margin-bottom: 4px; }
 .overleaf-panel input { min-width: 0; width: 100%; padding: 7px 9px; border: 1px solid #b8c2cb; border-radius: 4px; background: #fff; color: inherit; }
 .overleaf-panel input:disabled { background: #f3f5f7; color: #66737e; }
+.overleaf-token-label { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; margin: 14px 0 4px; font-size: 12px; }
+.overleaf-token-label label { margin: 0; }
+.overleaf-token-label a { color: #21618b; }
 .overleaf-panel code { overflow-wrap: anywhere; }
 .overleaf-status { display: flex; align-items: center; gap: 12px; justify-content: space-between; min-height: 24px; margin: 4px 0 8px; font-size: 12px; color: #52616e; }
 .overleaf-status > span { min-width: 0; overflow-wrap: anywhere; }

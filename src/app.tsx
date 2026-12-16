@@ -38,7 +38,12 @@ export function App({ store }: { store: Store }) {
     const [warning, setWarning] = useState(false);
     const logOpenRef = useRef(false);
     const logID = useRef(0);
-    useEffect(() => { store.overleaf.dispatch({ type: "PROBE" }); }, [store]);
+    useEffect(() => {
+        const probe = () => store.overleaf.dispatch({ type: "PROBE" });
+        probe();
+        window.addEventListener("hashchange", probe);
+        return () => window.removeEventListener("hashchange", probe);
+    }, [store]);
     useEffect(() => {
         if (dialog === "fonts" && closeFontsWhenReady.current && state.pdf && !state.busy && !state.missingFonts.length) {
             closeFontsWhenReady.current = false;
@@ -101,7 +106,7 @@ export function App({ store }: { store: Store }) {
     };
     const openOverleaf = () => { setDialog("overleaf"); store.overleaf.dispatch({ type: "INIT" }); };
     const closeOverleaf = () => { store.overleaf.dispatch({ type: "DISMISS_CONFIRM" }); setDialog(null); };
-    const overleafUrl = canonicalProjectUrl(overleaf.url);
+    const overleafUrl = overleaf.needsToken ? null : canonicalProjectUrl(overleaf.url);
     const overleafProject = overleaf.recentProjects.find(project => project.url === overleafUrl)?.name
         || (overleafUrl ? `${overleafUrl.split("/").pop()!.slice(0, 8)}…` : "");
 
