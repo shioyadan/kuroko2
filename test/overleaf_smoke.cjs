@@ -124,7 +124,7 @@ async function fixture(context) {
         connected: null, unavailable: false, expiredSession: false, conflictNext: false, failNext: false,
         holdRefresh: false, heldRefresh: null, requireToken: false, tokenSubmissions: 0,
         projects: new Map([[projectUrl, new Map()], [otherProjectUrl, new Map()]]),
-        requests: [], uploads: [], unexpected: [], failures: []
+        requests: [], uploads: [], pdfReads: [], unexpected: [], failures: []
     };
     const files = () => state.projects.get(state.connected);
     const snapshot = extra => ({ api: "kuroko-overleaf-v2", url: state.connected,
@@ -186,9 +186,12 @@ async function fixture(context) {
                     return await reply(route, { cancelled: true });
                 }
                 case "/pdf": {
-                    const bytes = files().get(url.searchParams.get("path"));
+                    const path = url.searchParams.get("path");
+                    state.pdfReads.push(path);
+                    const bytes = files().get(path);
                     assert.ok(bytes, "requested PDF exists");
                     assert.equal(url.searchParams.get("oid"), oid(bytes));
+                    if (state.holdPdf) await state.holdPdf;
                     return await route.fulfill({ contentType: "application/pdf", body: bytes });
                 }
                 case "/upload": {
@@ -208,7 +211,7 @@ async function fixture(context) {
                     }
                     if (state.conflictNext) {
                         state.conflictNext = false;
-                        files().set(destination, Buffer.concat([files().get(destination), Buffer.from("\n% another editor\n")]));
+                        files().set(destination, files().get(oldPath));
                         return await reply(route, { code: "conflict", error: "The PDF changed in Overleaf. Review the updated file and confirm again." }, 409);
                     }
                     const unchanged = files().has(destination) && files().get(destination).equals(bytes);
@@ -223,6 +226,91 @@ async function fixture(context) {
         }
     });
     return state;
+}
+
+async function checkProjectMatches(browser, unrelated, errors) {
+    const context = await browser.newContext({ acceptDownloads: true });
+    await context.addInitScript(() => {
+        Object.defineProperty(window, "showSaveFilePicker", { value: undefined, configurable: true });
+        localStorage.setItem("kuroko.suggestNames", "false");
+    });
+    const api = await fixture(context);
+    const page = await context.newPage();
+    page.on("pageerror", error => errors.push(error.message));
+    await page.goto(launchUrl);
+    await uploadButton(page).waitFor();
+    // Thin lines are sensitive to how the first page is downsampled.
+    const chart = x => `<svg width="720" height="468" xmlns="http://www.w3.org/2000/svg"><g fill="none" stroke-width="1">
+        <path stroke="black" d="M48 10V418H702 M10 204H718 M370 28V448"/>
+        <path stroke="#00a" d="M60 399L120 290L180 325L${x} 272L300 300L360 270L420 202L480 217L540 140L600 110L660 52"/></g></svg>`;
+    await paste(page, chart(240));
+    const original = await saveCurrent(page, "source.pdf");
+    const files = api.projects.get(projectUrl);
+    const external = "archive/2023/figure.PDF";
+    const duplicate = "paper/copy.pdf";
+    files.set("broken.pdf", Buffer.from("%PDF-invalid"));
+    files.set("other.pdf", unrelated);
+    files.set(external, original);
+    files.set(duplicate, original);
+    await paste(page, chart(242));
+    let panel = await openPanel(page);
+    const held = Promise.withResolvers();
+    api.holdPdf = held.promise;
+    await connect(panel);
+    await panel.getByText(/Comparing project PDFs/).waitFor();
+    await setDestination(panel, "manual.pdf");
+    held.resolve();
+    api.holdPdf = null;
+    const suggested = panel.getByRole("region", { name: "Suggested destinations", exact: true });
+    const match = suggested.getByRole("button", { name: `Use suggested destination ${external}`, exact: true });
+    await match.waitFor();
+    assert.equal(await suggested.getByRole("button").count(), 2, "both copies match, unrelated and unreadable PDFs do not");
+    assert.equal(api.pdfReads.length, 3, "each distinct PDF is read once");
+    assert.equal(await panel.getByLabel("PDF file name in project").inputValue(), "manual.pdf", "late matches cannot replace manual destinations");
+    assert.equal((await history(page)).length, 0, "scanning files never creates upload history");
+    assert.equal(api.requests.filter(r => r.method === "POST").length, 1, "only Connect needs a remote Git operation");
+    await closePanel(panel);
+
+    files.delete("broken.pdf");
+    api.pdfReads.length = 0;
+    await page.reload();
+    await connected(page, "01234567…");
+    await paste(page, chart(242));
+    panel = await openPanel(page);
+    await match.waitFor();
+    await panel.getByAltText(`First page of ${external}`, { exact: true }).waitFor();
+    assert.deepEqual(api.pdfReads, [external], "after reload only the selected preview needs PDF bytes");
+    assert.equal((await panel.getByLabel("Destination path").innerText()).trim(), external);
+    await panel.getByRole("button", { name: "Upload PDF", exact: true }).click();
+    await panel.getByRole("button", { name: "Cancel replacement", exact: true }).click();
+    assert.equal(api.uploads.length, 0, "an external match still requires confirmation");
+    const moved = "new-folder/renamed.pdf";
+    files.delete(external);
+    files.set(duplicate, unrelated);
+    files.set(moved, original);
+    await panel.getByRole("button", { name: "Refresh", exact: true }).click();
+    await panel.getByAltText(`First page of ${moved}`, { exact: true }).waitFor();
+    assert.equal(await match.count(), 0, "deleted paths no longer match");
+    assert.equal(await suggested.getByRole("button").count(), 1, "replaced PDFs cannot reuse stale matches");
+    assert.deepEqual(api.pdfReads, [external, moved], "renames reuse comparisons");
+
+    const pending = Promise.withResolvers();
+    api.holdPdf = pending.promise;
+    files.set("a.pdf", Buffer.concat([original, Buffer.from("\n%revision A")]));
+    files.set("b.pdf", Buffer.concat([original, Buffer.from("\n%revision B")]));
+    const reading = page.waitForRequest(request => new URL(request.url()).searchParams.get("path") === "a.pdf");
+    await panel.getByRole("button", { name: "Refresh", exact: true }).click();
+    await reading;
+    await panel.getByRole("button", { name: "Change project", exact: true }).click();
+    assert.equal(api.requests.at(-1).action, "/pdf", "disconnect waits for the current local Git read");
+    pending.resolve();
+    await panel.getByLabel("Overleaf Git URL").waitFor();
+    assert.deepEqual(api.pdfReads, [external, moved, "a.pdf"], "disconnect stops the scan before the next PDF");
+    await connect(panel, otherProjectUrl);
+    assert.equal(await suggested.count(), 0, "an in-flight scan cannot supply results to another project");
+    assert.deepEqual(api.failures, []);
+    assert.deepEqual(api.unexpected, []);
+    await context.close();
 }
 
 (async () => {
@@ -469,13 +557,13 @@ async function fixture(context) {
         await settle(panel);
         await setDestination(panel, "wrong-project.pdf");
         api.connected = otherProjectUrl;
-        api.projects.get(otherProjectUrl).set(newPath, stored.get(newPath));
+        api.projects.get(otherProjectUrl).set(newPath, stored.get(oldPath));
         await panel.getByRole("button", { name: "Upload PDF", exact: true }).click();
         await panel.getByRole("alert").filter({ hasText: "changed in another tab" }).waitFor();
         await settle(panel);
         assert.equal(api.uploads.at(-1).project, projectUrl);
         assert.equal(api.projects.get(otherProjectUrl).has("wrong-project.pdf"), false);
-        assert.equal(await panel.getByRole("region", { name: "Suggested destinations", exact: true }).count(), 0, "same paths and bytes in another project do not inherit suggestions");
+        assert.equal(await suggested.count(), 0, "same paths in another project do not inherit suggestions");
         await panel.getByRole("button", { name: "Change project", exact: true }).click();
         await connect(panel, otherProjectUrl);
         await connected(page, "abcdef01…", otherProjectUrl);
@@ -579,7 +667,8 @@ async function fixture(context) {
         assert.equal(api.tokenSubmissions, 1, "only explicit token entry sends the secret");
         assert.ok(!JSON.stringify(await history(page)).includes(token));
         assert.deepEqual(api.failures, []);
+        await checkProjectMatches(browser, current, errors);
         assert.deepEqual(errors, []);
-        console.log("Overleaf browser smoke passed: toolbar availability, named connection history, folder picker, preview/download, project-scoped persistent suggestions, confirmed upload/conflict, cancellation, storage fallback and mobile layout.");
+        console.log("Overleaf browser smoke passed: toolbar availability, named connection history, folder picker, preview/download, project-wide PDF matching, cache reuse, confirmed upload/conflict, cancellation, storage fallback and mobile layout.");
     } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

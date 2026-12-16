@@ -4,6 +4,7 @@ export interface FigureFingerprint {
     readonly version: 1;
     readonly aspect: number;
     readonly ink: readonly number[];
+    /** Empty when only the PDF is available. */
     readonly shapes: readonly number[];
 }
 export interface FigureMemory {
@@ -28,6 +29,8 @@ export function figureSimilarity(left: FigureFingerprint, right: FigureFingerpri
     if (union < 255) return 0; // Empty/nearly empty pages are not identifiable.
     const visual = intersection / union;
     if (visual < 0.65) return 0;
+    // Normalize the remaining weights when SVG element counts are unknown.
+    if (!left.shapes.length || !right.shapes.length) return (16 * visual + aspect) / 17;
     let common = 0, total = 0;
     for (let i = 0; i < SHAPES.length; i++) {
         common += Math.min(left.shapes[i] ?? 0, right.shapes[i] ?? 0);
@@ -41,7 +44,7 @@ export function validFingerprint(value: unknown): value is FigureFingerprint {
     const f = value as Partial<FigureFingerprint>;
     const validArray = (array: unknown, length: number, max: number): boolean => Array.isArray(array) && array.length === length && array.every(n => Number.isInteger(n) && n >= 0 && n <= max);
     return f.version === 1 && typeof f.aspect === "number" && Number.isFinite(f.aspect) && f.aspect > 0 &&
-        validArray(f.ink, GRID * GRID, 255) && validArray(f.shapes, SHAPES.length, 30000);
+        validArray(f.ink, GRID * GRID, 255) && (validArray(f.shapes, SHAPES.length, 30000) || validArray(f.shapes, 0, 0));
 }
 
 export function validFigureMemory(record: Partial<FigureMemory>): boolean {
@@ -49,7 +52,9 @@ export function validFigureMemory(record: Partial<FigureMemory>): boolean {
         record.thumbnail.length < MAX_THUMBNAIL_LENGTH && /^data:image\/png;base64,[a-zA-Z0-9+/=]+$/.test(record.thumbnail);
 }
 
-export async function describeFigure(svg: SvgDocument, preview: string): Promise<FigureMemory> {
+// Use a decoded PNG for both sources. Directly shrinking a canvas to 32 x 32
+// in Chrome drops fine lines and makes otherwise identical charts look different.
+export async function describeFigure(svg: SvgDocument | null, preview: string): Promise<FigureMemory> {
     const image = new Image(); image.src = preview;
     await image.decode();
     const canvas = document.createElement("canvas");
@@ -59,9 +64,12 @@ export async function describeFigure(svg: SvgDocument, preview: string): Promise
     ctx.drawImage(image, 0, 0, GRID, GRID);
     const pixels = ctx.getImageData(0, 0, GRID, GRID).data;
     const ink = Array.from({ length: GRID * GRID }, (_, i) => Math.min(255, Math.round((255 - Math.min(...pixels.slice(i * 4, i * 4 + 3))) * 2)));
-    const root = new DOMParser().parseFromString(svg.sanitized, SVG_MIME);
-    const shapes = SHAPES.map(tag => [...root.querySelectorAll(tag)].filter(node => !node.closest("defs,clipPath,mask,filter,pattern,marker")).length);
-    let scale = Math.min(1, 1200 / image.naturalWidth, 900 / image.naturalHeight);
+    const aspect = svg ? svg.width / svg.height : image.naturalWidth / image.naturalHeight;
+    const root = svg && new DOMParser().parseFromString(svg.sanitized, SVG_MIME);
+    const shapes = root ? SHAPES.map(tag => [...root.querySelectorAll(tag)].filter(node => !node.closest("defs,clipPath,mask,filter,pattern,marker")).length) : [];
+    // Project PDFs only need small thumbnails in the suggestion buttons.
+    const maxWidth = svg ? 1200 : 160;
+    let scale = Math.min(1, maxWidth / image.naturalWidth, maxWidth * 0.75 / image.naturalHeight);
     let thumbnail: string;
     do {
         canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
@@ -73,7 +81,7 @@ export async function describeFigure(svg: SvgDocument, preview: string): Promise
         scale *= 0.75; // Bound storage even for photographs or noisy embedded images.
     } while (thumbnail.length >= MAX_THUMBNAIL_LENGTH);
     canvas.width = canvas.height = 0;
-    return { fingerprint: { version: 1, aspect: svg.width / svg.height, ink, shapes }, thumbnail };
+    return { fingerprint: { version: 1, aspect, ink, shapes }, thumbnail };
 }
 
 export function matchingFigures<T extends { fingerprint: FigureFingerprint; savedAt: number }>(fingerprint: FigureFingerprint, records: readonly T[]): T[] {

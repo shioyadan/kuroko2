@@ -83,11 +83,21 @@ function recentFigures(values: readonly unknown[]): OverleafSavedFigure[] {
 }
 
 export function overleafDestinationSuggestions(memory: FigureMemory | null, project: string | null,
-    history: readonly OverleafSavedFigure[], files: readonly { path: string; oid: string }[]): OverleafSavedFigure[] {
+    history: readonly OverleafSavedFigure[], files: readonly { path: string; oid: string }[],
+    index?: ReadonlyMap<string, FigureMemory>): OverleafSavedFigure[] {
     const canonical = canonicalProjectUrl(project);
     if (!memory || !validFingerprint(memory.fingerprint) || !canonical) return [];
     const current = new Map(files.map(file => [file.path, file.oid]));
     const candidates = recentFigures(history).filter(record => record.project === canonical && current.get(record.path) === record.oid);
+    if (index?.size) {
+        for (const record of candidates) current.delete(record.path);
+        for (const [path, oid] of current) {
+            const page = index.get(oid);
+            if (page && validPdfPath(path)) {
+                candidates.push({ ...page, id: canonical + "\n" + path, project: canonical, path, oid, savedAt: 0 });
+            }
+        }
+    }
     return matchingFigures(memory.fingerprint, candidates);
 }
 

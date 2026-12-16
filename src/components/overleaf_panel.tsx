@@ -97,13 +97,13 @@ export function OverleafPanel({ store, pdf, preview, fileName, conversionBusy, o
             previewRequested.current = "";
             setSelectedPath("");
         }
-        if (!state.url || edited.current) return;
+        if (!state.url || edited.current || confirmation) return;
         const suggestion = pdf && !conversionBusy ? state.suggestions[0] : undefined;
         const initialFolder = state.lastSavedPath ? parentFolder(state.lastSavedPath) : "";
         setFolder(suggestion ? parentFolder(suggestion.path) : initialFolder);
         setName(suggestion ? baseName(suggestion.path) : pdfFileName(fileName));
         setSelectedPath(suggestion?.path ?? "");
-    }, [state.url, state.lastSavedPath, state.suggestions, pdf, conversionBusy, fileName]);
+    }, [state.url, state.lastSavedPath, state.suggestions, pdf, conversionBusy, fileName, confirmation]);
     useEffect(() => {
         if (!state.busy && state.savedRevision > savedRevision.current) {
             savedRevision.current = state.savedRevision;
@@ -164,7 +164,7 @@ export function OverleafPanel({ store, pdf, preview, fileName, conversionBusy, o
         onDrop={event => { event.preventDefault(); event.stopPropagation(); }}>
         {state.error && <p className="overleaf-error" role="alert">{state.error}</p>}
         {state.status && <div className="overleaf-status">
-            <span role="status">{state.status}</span>
+            <span role="status">{state.busy ? state.status : state.scanProgress || state.status}</span>
             {state.busy && <button aria-label="Cancel Overleaf operation" onClick={() => store.dispatch({ type: "CANCEL" })}>Cancel</button>}
         </div>}
         {!state.historyPersistent && <p className="help-text" role="status">Recent projects and destinations are available for this session only.</p>}
@@ -218,11 +218,11 @@ export function OverleafPanel({ store, pdf, preview, fileName, conversionBusy, o
                 </div>
             </div>
             {pdf && !conversionBusy && state.suggestions.length > 0 && <section className="overleaf-suggestions" aria-label="Suggested destinations">
-                <h3>Suggested destinations <span className="help-text">· Similar figures you uploaded</span></h3>
+                <h3>Suggested destinations <span className="help-text">· Similar PDFs in this project</span></h3>
                 <div>{state.suggestions.map(suggestion => <button key={suggestion.id} disabled={locked}
                     aria-label={`Use suggested destination ${suggestion.path}`} aria-pressed={destination === suggestion.path}
                     onClick={() => select(suggestion.path)}>
-                    <img src={suggestion.thumbnail} alt="Previously uploaded figure" draggable={false} />
+                    <img src={suggestion.thumbnail} alt="" draggable={false} />
                     <span>{suggestion.path}</span>
                 </button>)}</div>
             </section>}
@@ -265,11 +265,11 @@ export function OverleafPanel({ store, pdf, preview, fileName, conversionBusy, o
                         <h3>Currently in Overleaf</h3>
                         <figure>
                             {previousPreview ? <div className="overleaf-preview">
-                                <img src={previousPreview} alt={remote ? `First page of ${remote.path}` : `Previously uploaded ${shownPath}`} draggable={false} />
+                                <img src={previousPreview} alt={remote ? `First page of ${remote.path}` : `Preview of ${shownPath}`} draggable={false} />
                             </div> : <div className="overleaf-preview overleaf-preview-empty">{destinationFile
                                 ? state.busy ? "Loading PDF preview…" : "Preview unavailable. Select the file to try again."
                                 : pdf && !!trimmedName && !trimmedName.endsWith("/") ? "Save as a new file." : "Select a PDF to preview its first page."}</div>}
-                            <figcaption>{shownPath}<small>{remote ? "First page" : remembered ? "Previously uploaded preview" : ""}</small></figcaption>
+                            <figcaption>{shownPath}<small>{remote ? "First page" : remembered ? "Cached preview" : ""}</small></figcaption>
                         </figure>
                         {remote && !confirmation && <button className="overleaf-download" disabled={state.busy} onClick={() => store.dispatch({ type: "DOWNLOAD" })}>Download PDF</button>}
                     </section>

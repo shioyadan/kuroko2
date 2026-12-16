@@ -1,14 +1,14 @@
-/** Run one request in a disposable worker, bounding its heap and execution time. */
-export function workerRequest<T>(create: () => Worker, input: unknown, signal: AbortSignal,
+/** A factory creates a disposable worker. A caller-supplied worker can handle sequential requests. */
+export function workerRequest<T>(source: (() => Worker) | Worker, input: unknown, signal: AbortSignal,
     messages: { cancelled: string; timeout: string; failed: string }): Promise<T> {
     signal.throwIfAborted();
     return new Promise((resolve, reject) => {
-        const worker = create();
+        const worker = typeof source === "function" ? source() : source;
         const finish = () => {
             clearTimeout(timeout);
             signal.removeEventListener("abort", cancel);
             worker.onmessage = worker.onerror = null;
-            worker.terminate();
+            if (typeof source === "function") worker.terminate();
         };
         const cancel = () => { finish(); reject(new DOMException(messages.cancelled, "AbortError")); };
         const timeout = setTimeout(() => { finish(); reject(new Error(messages.timeout)); }, 30000);

@@ -1,6 +1,7 @@
 import { renderPdf } from "./core/pdf_preview";
 import { downloadBlob } from "./file_access";
 import type { FigureMemory } from "./core/figure_match";
+import { forgetProjectIndex, ProjectPdfIndex } from "./overleaf_index";
 import { canonicalProjectUrl, loadOverleafHistory, MAX_OVERLEAF_HISTORY, MAX_RECENT_PROJECTS,
     overleafDestinationSuggestions, projectDisplayName, putOverleafSavedFigure, readRecentProjects, validPdfPath, writeRecentProjects,
     type OverleafSavedFigure, type RecentOverleafProject } from "./overleaf_history";
@@ -22,6 +23,7 @@ export interface OverleafSnapshot {
     readonly recentProjects: readonly RecentOverleafProject[];
     readonly historyPersistent: boolean;
     readonly suggestions: readonly OverleafSavedFigure[];
+    readonly scanProgress: string;
     readonly savedRevision: number;
     readonly lastSavedPath: string | null;
     readonly busy: boolean;
@@ -59,11 +61,15 @@ function launcherSession(): string {
 export class OverleafStore {
     private state: OverleafSnapshot = {
         available: null, needsToken: false, url: null, files: [], folders: [], recentProjects: [], historyPersistent: true,
-        suggestions: [], savedRevision: 0, lastSavedPath: null,
+        suggestions: [], scanProgress: "", savedRevision: 0, lastSavedPath: null,
         busy: false, status: "", error: "", remote: null, confirmation: null
     };
     private session = launcherSession();
     private operation: { id: string; controller: AbortController; rendering: boolean } | null = null;
+    private foreground = Promise.resolve();
+    private indexRead: Promise<Uint8Array<ArrayBuffer>> | null = null;
+    private index: ProjectPdfIndex | null = null;
+    private scan: AbortController | null = null;
     private figure: FigureMemory | null = null;
     private history: readonly OverleafSavedFigure[] = [];
     private historyReady: Promise<void> | null = null;
@@ -85,8 +91,39 @@ export class OverleafStore {
     }
     private updateSuggestions(): void {
         const project = canonicalProjectUrl(this.state.url);
-        this.publish({ suggestions: overleafDestinationSuggestions(this.figure, this.state.url, this.history, this.state.files),
+        this.publish({ suggestions: overleafDestinationSuggestions(this.figure, project, this.history, this.state.files, this.index?.pages),
             lastSavedPath: this.history.find(record => record.project === project)?.path ?? null });
+    }
+    private stopScan(): void {
+        this.scan?.abort();
+        this.scan = null;
+        if (this.state.scanProgress) this.publish({ scanProgress: "" });
+    }
+    private startScan(): void {
+        if (!this.index || !this.figure || this.scan || this.state.busy || this.state.needsToken) return;
+        this.scan = new AbortController();
+        const { signal } = this.scan;
+        void this.index.scan(this.state.files, this.history, signal, async file => {
+            // Git accepts one operation at a time. Let user actions run between
+            // reads, even while PDFium is rendering the previous page.
+            while (this.operation) await this.foreground;
+            signal.throwIfAborted();
+            this.indexRead = this.readPdf(file);
+            try { return await this.indexRead; }
+            finally { this.indexRead = null; }
+        }, (current, total) => this.publish({ scanProgress: `Comparing project PDFs… ${current} / ${total}` }))
+            .catch(error => { if (!signal.aborted) console.warn("Could not cache Overleaf PDF comparisons.", error); })
+            .finally(() => {
+                if (signal.aborted) return;
+                this.publish({ scanProgress: "" });
+                this.updateSuggestions();
+            });
+    }
+    private async readPdf(file: OverleafFile): Promise<Uint8Array<ArrayBuffer>> {
+        const response = await this.request(`/pdf?${new URLSearchParams({ path: file.path, oid: file.oid })}`, {
+            headers: { "X-Kuroko-Operation": this.operation?.id ?? crypto.randomUUID() }
+        });
+        return new Uint8Array(await response.arrayBuffer());
     }
     private ensureHistory(): Promise<void> {
         if (!this.historyReady) {
@@ -106,10 +143,17 @@ export class OverleafStore {
         this.saveRecentProjects(recentProjects);
     }
     private saveRecentProjects(recentProjects: readonly RecentOverleafProject[]): void {
+        for (const { url } of this.state.recentProjects) {
+            if (!recentProjects.some(item => item.url === url)) {
+                void forgetProjectIndex(url).catch(error => console.warn("Could not remove the Overleaf PDF index.", error));
+            }
+        }
         this.publish({ recentProjects });
         try { writeRecentProjects(recentProjects); } catch (error) { this.historyError(error); }
     }
     private unavailable(): void {
+        this.stopScan();
+        this.index = null;
         this.publish({ available: false, needsToken: false, url: null, files: [], folders: [], remote: null,
             confirmation: null, suggestions: [], error: "", status: "" });
     }
@@ -122,8 +166,9 @@ export class OverleafStore {
         // This only reads local process state. Never clone/fetch a project on startup.
         this.probing = (async () => {
             try {
-                this.project(await (await this.request("")).json());
+                this.project(await (await this.request("")).json(), true);
                 await this.ensureHistory();
+                this.startScan();
                 if (this.state.url) this.rememberProject(this.state.url);
                 this.publish({ status: this.state.needsToken ? "Reconnect to Overleaf to continue."
                     : this.state.url ? "Overleaf project connected." : "Choose an Overleaf project to continue." });
@@ -133,12 +178,23 @@ export class OverleafStore {
         })().finally(() => { this.probing = null; });
         return this.probing;
     }
-    private project(value: Project): void {
+    private project(value: Project, probing = false): void {
         if (value.api !== "kuroko-overleaf-v2" || !Array.isArray(value.files)) {
             throw new Error("Open the URL printed by ./kuroko2.sh to use Overleaf.");
         }
-        const changedProject = canonicalProjectUrl(this.state.url) !== canonicalProjectUrl(value.url);
-        if (changedProject) this.clearConfirmation();
+        const project = canonicalProjectUrl(value.url);
+        const changedProject = canonicalProjectUrl(this.state.url) !== project;
+        if (changedProject) {
+            this.clearConfirmation();
+            this.index = project ? new ProjectPdfIndex(project) : null;
+        }
+        // Opening the upload dialog rechecks the local snapshot. It should not
+        // restart an in-progress scan when the project is unchanged.
+        const files = this.state.files;
+        if (!probing || changedProject || files.length !== value.files.length ||
+            files.some((file, i) => file.path !== value.files[i].path || file.oid !== value.files[i].oid)) {
+            this.stopScan();
+        }
         const remote = this.state.remote;
         this.publish({ available: true, url: value.url, files: value.files, folders: value.folders ?? [],
             remote: !changedProject && remote && value.files.some(file => file.path === remote.path && file.oid === remote.oid) ? remote : null });
@@ -170,7 +226,14 @@ export class OverleafStore {
         this.operation = operation;
         this.publish({ busy: true, error: "", status });
         console.info(status);
-        void task().catch(async error => {
+        const execute = async () => {
+            if (this.indexRead) {
+                await this.indexRead.catch(() => {});
+                operation.controller.signal.throwIfAborted();
+            }
+            await task();
+        };
+        this.foreground = execute().catch(async error => {
             if (error instanceof BridgeError && error.code === "session") return;
             const cancelled = (error instanceof BridgeError && error.code === "cancelled") || (error instanceof DOMException && error.name === "AbortError");
             if (cancelled) {
@@ -180,6 +243,7 @@ export class OverleafStore {
                 const message = error instanceof Error ? error.message : String(error);
                 this.publish({ error: message, status: "Overleaf operation failed.",
                     needsToken: this.state.needsToken || (error instanceof BridgeError && error.code === "authentication") });
+                if (this.state.needsToken) this.stopScan();
                 console.error(`Overleaf: ${message}`);
             }
             // Refresh a connected project's snapshot after a possible conflict.
@@ -190,6 +254,7 @@ export class OverleafStore {
         }).finally(() => {
             this.operation = null;
             this.publish({ busy: false });
+            this.startScan();
         });
     }
     dispatch(action: Action): void {
@@ -197,6 +262,7 @@ export class OverleafStore {
             this.figure = action.memory;
             this.clearConfirmation();
             this.updateSuggestions();
+            this.startScan();
             return;
         }
         if (action.type === "PROBE") {
@@ -210,7 +276,7 @@ export class OverleafStore {
             const operation = this.operation;
             if (!operation) return;
             operation.controller.abort();
-            if (!operation.rendering) void this.json("/cancel", { operation: operation.id }).catch(error => {
+            if (!this.indexRead && !operation.rendering) void this.json("/cancel", { operation: operation.id }).catch(error => {
                 console.warn(`Could not cancel the Overleaf operation: ${error instanceof Error ? error.message : String(error)}`);
             });
             return;
@@ -267,8 +333,7 @@ export class OverleafStore {
                 if (!file) break;
                 this.run("Opening Overleaf PDF…", async () => {
                     this.publish({ remote: null });
-                    const response = await this.request(`/pdf?${new URLSearchParams({ path: file.path, oid: file.oid })}`);
-                    const bytes = new Uint8Array(await response.arrayBuffer());
+                    const bytes = await this.readPdf(file);
                     this.operation!.rendering = true;
                     this.publish({ status: "Rendering Overleaf PDF…" });
                     const preview = await renderPdf(bytes, this.operation!.controller.signal);

@@ -113,3 +113,26 @@ test("suggestions keep the newest destination record and at most three similar f
     assert.deepEqual(suggestions.map(record => record.path), ["a.pdf", "b.pdf", "c.pdf"]);
     assert.equal(suggestions[0].id, "new-a");
 });
+
+test("first-page matches use current paths and preserve the original thumbnail for known uploads", () => {
+    const upload = saved("figures/latest.pdf");
+    const page = { fingerprint: { ...fingerprint(210, 610), shapes: [] }, thumbnail: "data:image/png;base64,BBBB" };
+    const index = new Map([[oid, page], ["b".repeat(40), { ...page, fingerprint: { ...fingerprint(650, 1000), shapes: [] } }]]);
+    const files = [
+        { path: upload.path, oid }, { path: "plots/old.PDF", oid }, { path: "changed.pdf", oid: "b".repeat(40) },
+        { path: "../out.pdf", oid }, { path: "not-a.pdf.tex", oid }
+    ];
+    const matches = overleafDestinationSuggestions(upload, project, [upload], files, index);
+    assert.deepEqual(matches.map(item => item.path), [upload.path, "plots/old.PDF"]);
+    assert.equal(matches[0].thumbnail, upload.thumbnail);
+    assert.equal(matches[1].thumbnail, page.thumbnail);
+    assert.deepEqual(overleafDestinationSuggestions(upload, project, [], [], index), []);
+});
+
+test("the upload history limit does not truncate the project search", () => {
+    const files = Array.from({ length: 45 }, (_, i) => ({ path: `figures/${i}.pdf`, oid: String(i).padStart(40, "0") }));
+    const page = { fingerprint: { ...fingerprint(), shapes: [] }, thumbnail: "data:image/png;base64,BBBB" };
+    const pages = new Map(files.slice(-4).map(file => [file.oid, page]));
+    const matches = overleafDestinationSuggestions(saved(), project, [], files, pages);
+    assert.deepEqual(matches.map(item => item.path), files.slice(-4, -1).map(file => file.path));
+});

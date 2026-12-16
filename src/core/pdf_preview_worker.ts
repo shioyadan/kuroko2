@@ -1,16 +1,19 @@
 import { PDFiumLibrary } from "@hyzyla/pdfium";
 import wasmUrl from "@hyzyla/pdfium/pdfium.wasm";
 
-globalThis.onmessage = async (event: MessageEvent<{ bytes: Uint8Array }>) => {
-    let library: PDFiumLibrary | undefined;
+// A project scan reuses the library, destroying each document before the next request.
+let library: PDFiumLibrary | undefined;
+globalThis.onmessage = async (event: MessageEvent<{ bytes: Uint8Array; maxEdge: number }>) => {
     try {
-        const binary = atob(wasmUrl.slice(wasmUrl.indexOf(",") + 1));
-        library = await PDFiumLibrary.init({ wasmBinary: Uint8Array.from(binary, char => char.charCodeAt(0)) });
+        if (!library) {
+            const binary = atob(wasmUrl.slice(wasmUrl.indexOf(",") + 1));
+            library = await PDFiumLibrary.init({ wasmBinary: Uint8Array.from(binary, char => char.charCodeAt(0)) });
+        }
         const document = await library.loadDocument(event.data.bytes);
         try {
             const page = document.getPage(0);
             const { originalWidth, originalHeight } = page.getOriginalSize();
-            const scale = 2400 / Math.max(originalWidth, originalHeight);
+            const scale = event.data.maxEdge / Math.max(originalWidth, originalHeight);
             const rendered = await page.render({
                 width: Math.max(1, Math.round(originalWidth * scale)),
                 height: Math.max(1, Math.round(originalHeight * scale)),
@@ -20,7 +23,7 @@ globalThis.onmessage = async (event: MessageEvent<{ bytes: Uint8Array }>) => {
         } finally { document.destroy(); }
     } catch (error) {
         globalThis.postMessage({ error: error instanceof Error ? error.message : String(error) });
-    } finally { library?.destroy(); }
+    }
 };
 
 export default null as unknown as { new(): Worker };
