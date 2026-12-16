@@ -558,6 +558,26 @@ class BridgeTests(GitFixture):
                     self.assertEqual(self.head(), before)
                 self.bridge.refresh()
 
+    def test_failed_push_verification_never_retries_an_uncertain_upload(self):
+        self.connect()
+        for failure, code in [(GitFailure(b"offline"), "git_error"), (BridgeError("Stopped", "cancelled"), "cancelled")]:
+            with self.subTest(code=code):
+                git = self.bridge._git
+                pushes = []
+
+                def interrupted(*args, **kwargs):
+                    if args[0] == "push":
+                        pushes.append(args)
+                        raise GitFailure(b"lost response")
+                    if args[0] == "fetch" and pushes:
+                        raise failure
+                    return git(*args, **kwargs)
+
+                with patch.object(self.bridge, "_git", side_effect=interrupted):
+                    error = self.assert_rejected(lambda: self.bridge.upload("new.pdf", "", EDITED_PDF), code)
+                self.assertIn("Refresh", str(error))
+                self.assertEqual(len(pushes), 1)
+
     def test_commit_author_uses_configured_identity_and_has_a_fallback(self):
         self.connect()
         self.bridge.upload("fallback.pdf", "", PDF)
