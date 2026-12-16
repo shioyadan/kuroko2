@@ -34,13 +34,15 @@ clean:
 VERSION := $(shell node -p 'require("./package.json").version')
 ARCHIVE_NAME := kuroko-v$(VERSION)
 archive:
-	rm -rf dist-release/$(ARCHIVE_NAME) dist-release/$(ARCHIVE_NAME).zip
+	rm -rf dist-release/$(ARCHIVE_NAME)
 	mkdir -p dist-release/$(ARCHIVE_NAME)/docs
 	cp dist-web/index.html README.md README.ja.md LICENSE.md THIRD_PARTY_LICENSES.md dist-release/$(ARCHIVE_NAME)/
 	python3 tools/bundle_launcher.py kuroko2.sh kuroko2_server.py dist-release/$(ARCHIVE_NAME)/kuroko2.sh
 	bash -n dist-release/$(ARCHIVE_NAME)/kuroko2.sh
 	cp docs/development.md dist-release/$(ARCHIVE_NAME)/docs/
-	cd dist-release && zip -q -r $(ARCHIVE_NAME).zip $(ARCHIVE_NAME)
-	zip -T dist-release/$(ARCHIVE_NAME).zip
+	tar -czf dist-release/$(ARCHIVE_NAME).tar.gz -C dist-release $(ARCHIVE_NAME)
+	@set -eu; unpack=$$(mktemp -d); trap 'rm -rf "$$unpack"' EXIT; \
+		tar -xzf dist-release/$(ARCHIVE_NAME).tar.gz -C "$$unpack"; \
+		"$$unpack/$(ARCHIVE_NAME)/kuroko2.sh" --help
 release-archive: check
 	$(MAKE) archive

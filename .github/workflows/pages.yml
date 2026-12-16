@@ -44,7 +44,7 @@ jobs:
         run: |
           mkdir -p dist-site
           cp dist-web/index.html dist-site/index.html
-          cp dist-release/kuroko-latest.zip dist-site/kuroko-latest.zip
+          cp dist-release/kuroko-latest.tar.gz dist-site/
           touch dist-site/.nojekyll
 
       - name: Upload Pages artifact

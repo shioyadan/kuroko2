@@ -7,18 +7,18 @@ script_path="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.
 script_dir="$(CDPATH= cd -- "$(dirname -- "$script_path")" && pwd)"
 
 if [ "$#" -eq 1 ] && [ "$1" = "--update" ]; then
-    python3 - "$script_path" "$build" "${KUROKO_UPDATE_URL:-https://shioyadan.github.io/kuroko2/kuroko-latest.zip}" 3<&0 <<'KUROKO2_UPDATE_PYTHON'
+    python3 - "$script_path" "$build" "${KUROKO_UPDATE_URL:-https://shioyadan.github.io/kuroko2/kuroko-latest.tar.gz}" 3<&0 <<'KUROKO2_UPDATE_PYTHON'
 from pathlib import Path, PurePosixPath
+import gzip
 import os
 import re
 import shutil
 import signal
-import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 from urllib.request import urlopen
-from zipfile import ZipFile
 
 launcher = Path(sys.argv[1])
 installed_build = sys.argv[2]
@@ -30,41 +30,50 @@ limit = 128 * 1024 * 1024
 def interrupted(signum, frame):
     raise KeyboardInterrupt
 
+def copy_limited(source, output):
+    size = 0
+    while chunk := source.read(1024 * 1024):
+        size += len(chunk)
+        if size > limit:
+            raise ValueError("The update archive is too large.")
+        output.write(chunk)
+
 def update():
     current = re.fullmatch(build_pattern, installed_build)
     if not current or (directory / ".git").exists() or not (directory / "index.html").is_file():
         raise ValueError("Only an extracted distribution with index.html next to kuroko2.sh can be updated. Source checkouts must be rebuilt.")
     with tempfile.TemporaryDirectory(prefix=".kuroko2-update-", dir=directory) as temporary:
         stage = Path(temporary)
-        archive = stage / "update.zip"
+        archive = stage / "update.tar.gz"
         print("Downloading the latest kuroko 2 development build...", flush=True)
         with urlopen(sys.argv[3], timeout=30) as response, archive.open("wb") as output:
-            size = 0
-            while chunk := response.read(1024 * 1024):
-                size += len(chunk)
-                if size > limit:
-                    raise ValueError("The update archive is too large.")
-                output.write(chunk)
+            copy_limited(response, output)
+        # Check the gzip checksum and bound the entire tar, including headers.
+        tar_path = stage / "update.tar"
+        with gzip.open(archive, "rb") as source, tar_path.open("wb") as output:
+            copy_limited(source, output)
         payload = stage / "payload"
         payload.mkdir()
-        with ZipFile(archive) as package:
+        with tarfile.open(tar_path, "r:") as package:
             seen = set()
-            for member in package.infolist():
-                path = PurePosixPath(member.filename)
-                if (member.filename in seen or path.is_absolute() or ".." in path.parts or
-                        "\\" in member.filename or not path.parts or path.parts[0] != "kuroko-latest" or
-                        stat.S_ISLNK(member.external_attr >> 16)):
+            for member in package:
+                path = PurePosixPath(member.name)
+                if (path in seen or ".." in path.parts or "\\" in member.name or
+                        not path.parts or path.parts[0] != "kuroko-latest" or
+                        not (member.isdir() or member.type in (tarfile.REGTYPE, tarfile.AREGTYPE)) or
+                        member.sparse is not None or member.size < 0):
                     raise ValueError("The downloaded update contains an unsafe archive path.")
-                seen.add(member.filename)
-            selected = [name for name in files if "kuroko-latest/" + name in seen]
-            if not all(name in selected for name in files[:2]):
-                raise ValueError("The downloaded update is missing kuroko2.sh or index.html.")
-            if sum(package.getinfo("kuroko-latest/" + name).file_size for name in selected) > limit:
-                raise ValueError("The unpacked update is too large.")
-            for name in selected:
+                seen.add(path)
+                name = path.relative_to("kuroko-latest").as_posix()
+                if member.isdir() or name not in files:
+                    continue
                 target = payload / name
                 target.parent.mkdir(exist_ok=True)
-                target.write_bytes(package.read("kuroko-latest/" + name))
+                with package.extractfile(member) as source, target.open("wb") as output:
+                    shutil.copyfileobj(source, output)
+        selected = [name for name in files if (payload / name).is_file()]
+        if not all(name in selected for name in files[:2]):
+            raise ValueError("The downloaded update is missing kuroko2.sh or index.html.")
         script = (payload / "kuroko2.sh").read_text(encoding="utf-8")
         versions = re.findall(r"^build=(.*)$", script, re.MULTILINE)
         available = re.fullmatch(build_pattern, versions[0]) if len(versions) == 1 else None

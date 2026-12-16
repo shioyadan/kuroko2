@@ -28,7 +28,7 @@ def bundle(launcher, server, output):
         raise ValueError("Launcher template or embedded Python delimiter is invalid")
     embedded = f'exec python3 - --port "$port" --index "$index_file" <<\'{marker}\'\n{python}\n{marker}'
     output.write_text(source.replace(command, embedded), encoding="utf-8")
-    output.chmod(launcher.stat().st_mode & 0o777)
+    output.chmod(0o755)
 
 
 if __name__ == "__main__":
